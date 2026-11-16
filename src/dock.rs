@@ -574,6 +574,8 @@ struct State {
     /// Lists the notification icons missing from the dock above the chevron.
     flyout: HWND,
     flyout_open: bool,
+    /// When the flyout began settling in, for its opening bounce.
+    flyout_settle: Option<Instant>,
     flyout_hover: Option<usize>,
     /// The process whose menu was opened from the flyout. The flyout stays
     /// open beside it, and closes when the menu closes or on a click outside both.
@@ -925,6 +927,7 @@ impl Dock {
             hidden: Vec::new(),
             flyout: HWND::default(),
             flyout_open: false,
+            flyout_settle: None,
             flyout_hover: None,
             flyout_menu: None,
             flyout_kin: Vec::new(),
@@ -1559,6 +1562,7 @@ impl State {
                 }
             }
         }
+    }
 
     fn request_motion_tick(&mut self) {
         self.hover_tick.get_or_insert_with(Instant::now);
@@ -2624,6 +2628,7 @@ impl State {
         self.hover_part_level += (part_goal - self.hover_part_level).clamp(-step, step);
         moving |= self.hover_part_level != part_goal;
         moving |= self.step_collection_motion();
+        moving |= self.step_flyout_settle();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             if self.flyout_open {
@@ -2656,6 +2661,17 @@ impl State {
         row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
         let width = (row.width(layout_scale) * scale).ceil() as i32;
         (capacity, scroll, width)
+    }
+
+    /// Keeps the flyout's opening bounce running until it settles.
+    fn step_flyout_settle(&mut self) -> bool {
+        if self
+            .flyout_settle
+            .is_some_and(|started| started.elapsed() >= Duration::from_millis(motion::FLYOUT_SETTLE_MS))
+        {
+            self.flyout_settle = None;
+        }
+        self.flyout_settle.is_some()
     }
 
     fn place(&mut self) {
@@ -2927,6 +2943,10 @@ impl State {
         self.hide_windows();
         self.flyout_open = true;
         self.flyout_hover = None;
+        self.flyout_settle = self.animations_enabled.then(Instant::now);
+        if self.flyout_settle.is_some() {
+            self.request_motion_tick();
+        }
         self.layout_flyout();
         unsafe {
             let _ = SetWindowPos(
@@ -2995,6 +3015,7 @@ impl State {
         self.flyout_open = false;
         self.flyout_hover = None;
         self.end_flyout_menu();
+        self.flyout_settle = None;
         if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
             self.hide_tip();
         }
@@ -5020,6 +5041,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     tray_exits,
                     palette,
                     dpi,
+                    flyout_settle,
                     flyout_hover,
                     flyout_renderer,
                     tip_renderer,
@@ -5048,6 +5070,10 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             tray_motion,
                             tray_exits,
                             hover: *flyout_hover,
+                            open: flyout_settle.map_or(1.0, |started| {
+                                (started.elapsed().as_secs_f32() * 1000.0 / motion::FLYOUT_SETTLE_MS as f32)
+                                    .clamp(0.0, 1.0)
+                            }),
                         },
                     )
                 };

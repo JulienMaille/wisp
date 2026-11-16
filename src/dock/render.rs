@@ -160,6 +160,8 @@ pub struct FlyoutFrame<'a> {
     pub(super) tray_motion: &'a HashMap<Key, TrayMotion>,
     pub(super) tray_exits: &'a [TrayExit],
     pub hover: Option<usize>,
+    /// Opening progress, for the flyout's settling bounce.
+    pub open: f32,
 }
 
 fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCWSTR, scale: f32) -> Result<Formats> {
@@ -763,7 +765,7 @@ fn background(target: &Target, palette: &Palette, layout_scale: f32) {
 
 /// Draws a notification icon centered on (`x`, `y`). Its pixels are made
 /// for this DPI, so they map one to one onto the screen.
-fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32, opacity: f32) -> Result<()> {
+fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32, opacity: f32, zoom: f32) -> Result<()> {
     let Some(pixels) = &shown.pixels else { return Ok(()) };
     let key = shown.icon.key();
     let scale = dpi as f32 / 96.0;
@@ -789,8 +791,8 @@ fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32, opaci
             target.tray.insert(key, (pixels.clone(), bitmap));
         }
         let (width, height) = (
-            pixels.width as f32 / scale * motion::zoom(opacity),
-            pixels.height as f32 / scale * motion::zoom(opacity),
+            pixels.width as f32 / scale * motion::zoom(opacity) * zoom,
+            pixels.height as f32 / scale * motion::zoom(opacity) * zoom,
         );
         let left = ((x - width / 2.0) * scale).round() / scale;
         let top = ((y - height / 2.0) * scale).round() / scale;
@@ -856,6 +858,14 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
     let scale = frame.dpi as f32 / 96.0;
     let snap = |dip: f32| (dip * scale).round() / scale;
     let cell = logic::FLYOUT_CELL;
+    let zoom = motion::flyout_settle(frame.open);
+    let (grid_width, grid_height) = logic::flyout_size(frame.hidden.len().max(1));
+    let center = |x: f32, y: f32| {
+        (
+            grid_width / 2.0 + (x - grid_width / 2.0) * zoom,
+            grid_height / 2.0 + (y - grid_height / 2.0) * zoom,
+        )
+    };
     let now = Instant::now();
     for (index, icon) in shown.iter().enumerate() {
         let key = icon.icon.key();
@@ -870,36 +880,28 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
                 (left, top, opacity)
             },
         );
+        let (hl, ht) = center(left, top);
+        let (hr, hb) = center(left + cell, top + cell);
         if frame.hover == Some(index) {
             unsafe {
                 target.brush.SetColor(&frame.palette.row_selected);
                 target.rt.FillRoundedRectangle(
                     &rounded(
-                        rect(
-                            snap(left + 2.0),
-                            snap(top + 2.0),
-                            snap(left + cell - 2.0),
-                            snap(top + cell - 2.0),
-                        ),
+                        rect(snap(hl + 2.0), snap(ht + 2.0), snap(hr - 2.0), snap(hb - 2.0)),
                         TILE_RADIUS,
                     ),
                     &target.brush,
                 );
             }
         }
-        tray_icon(target, frame.dpi, icon, left + cell / 2.0, top + cell / 2.0, opacity)?;
+        let (ix, iy) = center(left + cell / 2.0, top + cell / 2.0);
+        tray_icon(target, frame.dpi, icon, ix, iy, opacity, zoom)?;
     }
     for exit in frame.tray_exits {
         let (left, opacity, _) = exit.motion.x.value(now);
         let (top, _, _) = exit.motion.y.value(now);
-        tray_icon(
-            target,
-            frame.dpi,
-            &exit.shown,
-            left + cell / 2.0,
-            top + cell / 2.0,
-            opacity,
-        )?;
+        let (ix, iy) = center(left + cell / 2.0, top + cell / 2.0);
+        tray_icon(target, frame.dpi, &exit.shown, ix, iy, opacity, zoom)?;
     }
     Ok(())
 }
@@ -1215,6 +1217,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                             + (position - index as f32) * logic::TRAY_W * frame.layout_scale,
                         middle,
                         opacity,
+                        1.0,
                     )?;
                 }
                 continue;
@@ -1365,6 +1368,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     + logic::TRAY_W * frame.layout_scale / 2.0,
                 (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale,
                 opacity,
+                1.0,
             )?;
         }
     }

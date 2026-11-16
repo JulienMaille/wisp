@@ -5,7 +5,16 @@ use std::time::{Duration, Instant};
 pub const ENTER_MS: u64 = 220;
 pub const MOVE_MS: u64 = 240;
 pub const EXIT_MS: u64 = 190;
+/// How long the notification flyout takes to settle when it opens.
+pub const FLYOUT_SETTLE_MS: u64 = 240;
 const ENTER_SCALE: f32 = 0.45;
+
+/// The flyout's zoom as it opens: it starts small, settles just past full
+/// size, then rests at 1.
+pub fn flyout_settle(progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    0.82 + 0.18 * (1.0 - super::logic::slide_value(1.0, 0.0, t))
+}
 
 pub fn zoom(opacity: f32) -> f32 {
     ENTER_SCALE + (1.0 - ENTER_SCALE) * opacity.clamp(0.0, 1.0)
@@ -71,6 +80,13 @@ mod tests {
         assert!(position > 1.0 && position < 2.0);
         assert!(opacity < 0.5 && opacity > 0.0);
         assert!(active);
+    }
+
+    #[test]
+    fn flyout_settle_overshoots_then_rests_at_full_size() {
+        assert!(flyout_settle(0.0) < 1.0);
+        assert!(flyout_settle(0.65) > 1.0);
+        assert_eq!(flyout_settle(1.0), 1.0);
     }
 
     #[test]
