@@ -474,6 +474,7 @@ impl Settings {
             let choices = vec![
                 ("multiple".into(), "Only for multiple windows".into()),
                 ("always".into(), "Always".into()),
+                ("thumbnails".into(), "Previews for every app".into()),
                 ("off".into(), "Off".into()),
             ];
             let selected = choices.iter().position(|(v, _)| v == &c.window_list).unwrap_or(0);
