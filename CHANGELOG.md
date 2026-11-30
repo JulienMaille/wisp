@@ -6,7 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- The dock can show live window previews when Window list is set to Previews for every app.
+- The dock can show live DWM window previews with titles and close buttons when Window list is set to Previews for every app.
 
 ### Fixes
 
