@@ -21,6 +21,8 @@ pub const TIMER: usize = 111;
 
 const SHOW_MS: u32 = 110;
 const HIDE_MS: u32 = 90;
+/// Physical height below which a minimized source is only its caption stub.
+const MIN_ICONIC_FRAME: usize = 96;
 const SIGNAL_CLASS: PCWSTR = w!("TaskListThumbnailWnd");
 
 /// A registered source and its latest pixel dimensions.
@@ -191,13 +193,14 @@ impl Thumbnails {
         for (column, preview) in self.previews.iter_mut().enumerate() {
             if let Some(preview) = preview {
                 let old_size = preview.size;
-                preview.size = if unsafe { IsIconic(HWND(self.targets[column] as _)) }.as_bool() {
-                    (0, 0)
-                } else {
-                    unsafe { DwmQueryThumbnailSourceSize(preview.id) }
-                        .map(|s| (s.cx.max(0) as usize, s.cy.max(0) as usize))
-                        .unwrap_or_default()
-                };
+                let size = unsafe { DwmQueryThumbnailSourceSize(preview.id) }
+                    .map(|s| (s.cx.max(0) as usize, s.cy.max(0) as usize))
+                    .unwrap_or_default();
+                // DWM keeps a minimized window's last frame, as the taskbar
+                // shows. Without one it reports the minimized caption stub,
+                // which falls back to the app icon.
+                let stub = unsafe { IsIconic(HWND(self.targets[column] as _)) }.as_bool() && size.1 < MIN_ICONIC_FRAME;
+                preview.size = if stub { (0, 0) } else { size };
                 let width = logic::thumbnail_tile_width(preview.size.0, preview.size.1);
                 changed |= old_size != preview.size;
                 self.widths[column] = width;
