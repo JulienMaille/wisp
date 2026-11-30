@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "wisp"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "nucleo-matcher",
  "serde",

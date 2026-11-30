@@ -2,7 +2,7 @@
 
 User-facing changes in each release. Each release on GitHub lists these notes and its pull requests.
 
-## Unreleased
+## 0.9.1 - 2026-11-30
 
 ### New
 
