@@ -982,47 +982,37 @@ impl Dock {
             return Err(Error::from_thread());
         }
         // Chromium stops rendering occluded windows, which makes both DWM
-        // thumbnails and WGC black. It watches for the taskbar's preview class
-        // to show and un-occludes its windows. Use that class for the list so
-        // previews of Chromium apps get fresh frames too.
-        let previews = WNDCLASSEXW {
+        // thumbnails and WGC black. It un-occludes them while a window of the
+        // taskbar's preview class shows, so previews show a hidden one.
+        let signal = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(popup_wndproc),
+            lpfnWndProc: Some(thumbnails::thumb_wndproc),
             hInstance: instance.into(),
-            lpszClassName: w!("TaskListThumbnailWnd"),
-            hCursor: class.hCursor,
-            cbWndExtra: size_of::<isize>() as i32,
+            lpszClassName: thumbnails::SIGNAL_CLASS,
             ..Default::default()
         };
-        if unsafe { RegisterClassExW(&previews) } == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+        if unsafe { RegisterClassExW(&signal) } == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread());
         }
-        for (kind, style, title, class) in [
+        for (kind, style, title) in [
             // The flyout takes focus, for Esc and closing on a click elsewhere.
-            (
-                Popup::Flyout,
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                w!("Notification area"),
-                popup.lpszClassName,
-            ),
+            (Popup::Flyout, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("Notification area")),
             (
                 Popup::Tip,
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                 w!("Wisp Dock tooltip"),
-                popup.lpszClassName,
             ),
             // The window list takes clicks, but not the focus.
             (
                 Popup::Windows,
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 w!("Wisp Dock windows"),
-                previews.lpszClassName,
             ),
         ] {
             let window = unsafe {
                 CreateWindowExW(
                     style,
-                    class,
+                    popup.lpszClassName,
                     title,
                     WS_POPUP | WS_CAPTION,
                     0,
@@ -2932,14 +2922,14 @@ impl State {
 
     /// Drops every live preview when the popup closes or its windows change.
     fn clear_thumbnails(&mut self) {
-        self.thumbnails.clear();
+        self.thumbnails.close();
         self.windows_renderer.clear_captures();
     }
 
     /// Registers previews for the windows the popup will actually show.
     fn register_thumbnails(&mut self) {
         if self.window_list_mode != WindowListMode::Thumbnails {
-            self.thumbnails.clear();
+            self.thumbnails.close();
             return;
         }
         self.thumbnails.sync(self.windows, &self.windows_targets, self.dpi);
@@ -3156,11 +3146,6 @@ impl State {
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            // Chromium's occlusion hook listens for EVENT_OBJECT_SHOW on the
-            // taskbar preview class; SWP_SHOWWINDOW alone does not raise it.
-            if self.window_list_mode == WindowListMode::Thumbnails {
-                let _ = ShowWindow(self.windows, SW_SHOWNOACTIVATE);
-            }
             let _ = InvalidateRect(Some(self.windows), None, false);
         }
         self.thumbnails.set_base(RECT {

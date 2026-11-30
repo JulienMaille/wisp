@@ -391,18 +391,23 @@ impl Renderer {
                 target
                     .captures
                     .retain(|column, _| captures.iter().any(|(c, _)| c == column));
-                // This remains visible when capture is unavailable or a window is minimized.
+                // A soft placeholder under each preview, left alone when a
+                // window is minimized or its first frame hasn't arrived.
+                let placeholder = D2D1_COLOR_F {
+                    a: 0.06,
+                    ..palette.text
+                };
                 for column in 0..tiles {
-                    let left = pad + column as f32 * step;
+                    let left = pad + column as f32 * step + 2.0;
+                    let top = pad + 2.0;
                     unsafe {
-                        target.brush.SetColor(&palette.text);
-                        target.rt.DrawText(
-                            &"Preview unavailable".encode_utf16().collect::<Vec<_>>(),
-                            &formats.row,
-                            &rect(left, pad, left + logic::THUMB_W, pad + logic::THUMB_H),
+                        target.brush.SetColor(&placeholder);
+                        target.rt.FillRoundedRectangle(
+                            &rounded(
+                                rect(left, top, left + logic::THUMB_W - 4.0, top + logic::THUMB_H - 4.0),
+                                3.0,
+                            ),
                             &target.brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
                         );
                     }
                 }

@@ -17,10 +17,10 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, COLOR_WINDOW, EndPaint, FillRect
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-    HTTRANSPARENT, HWND_TOPMOST, IsIconic, IsWindow, KillTimer, LWA_ALPHA, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_NCHITTEST,
-    WM_PAINT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    HTTRANSPARENT, HWND_TOPMOST, IsIconic, IsWindow, KillTimer, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    WM_NCHITTEST, WM_PAINT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
@@ -40,6 +40,10 @@ const RISE: f32 = 4.0;
 const HOST_INSET: f32 = 2.0;
 /// Alpha of the layered hover wash over a preview, out of 255.
 const HOVER_ALPHA: u8 = 18;
+/// The taskbar's preview class. Chromium keeps rendering occluded windows
+/// while one shows.
+pub const SIGNAL_CLASS: windows::core::PCWSTR = w!("TaskListThumbnailWnd");
+
 struct Preview {
     id: isize,
     host: HWND,
@@ -63,6 +67,8 @@ pub struct Thumbnails {
     capture: Option<super::capture::Capture>,
     /// One layered wash, moved over whichever tile the pointer rests on.
     overlay: HWND,
+    /// An invisible window of [`SIGNAL_CLASS`], shown while previews are open.
+    signal: HWND,
     anim: Option<Anim>,
     /// Cached source handles, so an unchanged hover does not rebuild hosts.
     targets: Vec<isize>,
@@ -85,6 +91,7 @@ impl Thumbnails {
             captures: Vec::new(),
             capture: None,
             overlay: HWND::default(),
+            signal: HWND::default(),
             anim: None,
             targets: Vec::new(),
             base: RECT::default(),
@@ -136,6 +143,18 @@ impl Thumbnails {
 
     pub fn set_base(&mut self, base: RECT) {
         self.base = base;
+    }
+
+    /// Drops every live preview and the Chromium signal: the list closed.
+    pub fn close(&mut self) {
+        self.clear();
+        if !self.signal.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.signal, SW_HIDE);
+                let _ = DestroyWindow(self.signal);
+            }
+            self.signal = HWND::default();
+        }
     }
 
     /// Drops every live preview.
@@ -249,6 +268,31 @@ impl Thumbnails {
             if !self.overlay.is_invalid() {
                 unsafe {
                     let _ = SetLayeredWindowAttributes(self.overlay, COLORREF(0), HOVER_ALPHA, LWA_ALPHA);
+                }
+            }
+        }
+        if self.signal.is_invalid() {
+            self.signal = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    SIGNAL_CLASS,
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(popup),
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            if !self.signal.is_invalid() {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(self.signal, COLORREF(0), 0, LWA_ALPHA);
+                    let _ = ShowWindow(self.signal, SW_SHOWNOACTIVATE);
                 }
             }
         }
@@ -418,7 +462,7 @@ impl Thumbnails {
 
 impl Drop for Thumbnails {
     fn drop(&mut self) {
-        self.clear();
+        self.close();
     }
 }
 
