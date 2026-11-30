@@ -11,16 +11,19 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, IsIconic, KillTimer, LWA_ALPHA, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetTimer, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    ShowWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 /// Dock timer used for the popup fade.
 pub const TIMER: usize = 111;
 
-const SHOW_MS: u32 = 110;
+const SHOW_MS: u32 = 180;
 const HIDE_MS: u32 = 90;
+/// The previews rise into place as they fade in: enough travel to read as a
+/// settle without the popup appearing to fly up from below.
+const RISE: f32 = 10.0;
 /// Physical height below which a minimized source is only its caption stub.
 const MIN_ICONIC_FRAME: usize = 96;
 const SIGNAL_CLASS: PCWSTR = w!("TaskListThumbnailWnd");
@@ -48,6 +51,8 @@ pub struct Thumbnails {
     targets: Vec<isize>,
     dpi: u32,
     owner: HWND,
+    /// Popup position at rest, so the rise never drifts from the layout.
+    base: Option<(i32, i32)>,
     /// Aspect-derived tile widths, in DIPs.
     pub widths: Vec<f32>,
     /// Number of sources with room in the popup.
@@ -68,16 +73,11 @@ impl Thumbnails {
     /// How far the previews are currently faded in.
     pub fn amount(&self) -> f32 {
         let Some(anim) = self.anim else { return 1.0 };
-        let showing = anim.to == 1.0;
-        let duration = if showing { SHOW_MS } else { HIDE_MS };
+        let duration = if anim.to == 1.0 { SHOW_MS } else { HIDE_MS };
         let t = (anim.started.elapsed().as_secs_f32() / (duration as f32 / 1000.0)).clamp(0.0, 1.0);
-        // A quick ease-out on arrival, a plain gentle fade on the way out.
-        let eased = if showing {
-            crate::ease::out_cubic(t)
-        } else {
-            crate::ease::smoothstep(t)
-        };
-        anim.from + (anim.to - anim.from) * eased
+        // The same gentle curve both ways, so the rise reads as deliberate
+        // travel rather than a flicker at the head of the animation.
+        anim.from + (anim.to - anim.from) * crate::ease::smoothstep(t)
     }
 
     /// Whether the popup is fading towards hidden.
@@ -248,6 +248,28 @@ impl Thumbnails {
         }
     }
 
+    /// Records the popup's rest position for the rise to settle back to.
+    pub fn set_base(&mut self, left: i32, top: i32) {
+        self.base = Some((left, top));
+    }
+
+    /// The entire popup, labels included, rises into place with the fade.
+    fn rise(&self, popup: HWND, dpi: u32) {
+        let Some((left, top)) = self.base else { return };
+        let rise = rise(self.amount(), dpi);
+        unsafe {
+            let _ = SetWindowPos(
+                popup,
+                None,
+                left,
+                top + rise,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     /// Starts the fade in when the previews first appear.
     pub fn begin_show(&mut self, owner: HWND, popup: HWND, dpi: u32) {
         self.owner = owner;
@@ -260,6 +282,7 @@ impl Thumbnails {
             to: 1.0,
         });
         self.place(popup, dpi, 0.0);
+        self.rise(popup, dpi);
         unsafe {
             let _ = SetTimer(Some(owner), TIMER, 16, None);
         }
@@ -304,6 +327,7 @@ impl Thumbnails {
         let duration = if anim.to == 1.0 { SHOW_MS } else { HIDE_MS };
         let t = anim.started.elapsed().as_secs_f32() / (duration as f32 / 1000.0);
         let amount = self.amount();
+        self.rise(popup, dpi);
         self.place(popup, dpi, amount);
         if t < 1.0 {
             return false;
@@ -322,7 +346,36 @@ impl Drop for Thumbnails {
     }
 }
 
+/// How far below its rest position the popup sits for the current fade amount.
+fn rise(amount: f32, dpi: u32) -> i32 {
+    ((1.0 - amount.clamp(0.0, 1.0)) * RISE * (dpi as f32 / 96.0)).round() as i32
+}
+
 /// The transparent Chromium signal has no rendering or input of its own.
 unsafe extern "system" fn signal_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rise;
+
+    #[test]
+    fn preview_rise_settles_at_rest_and_scales_with_dpi() {
+        assert_eq!(rise(1.0, 96), 0);
+        assert_eq!(rise(0.0, 96), 10);
+        assert_eq!(rise(0.0, 192), 20);
+        // An overshooting ease never lifts the popup past its rest position.
+        assert_eq!(rise(2.0, 96), 0);
+        assert_eq!(rise(-1.0, 96), 10);
+    }
+
+    #[test]
+    fn preview_rise_covers_its_travel_across_the_show() {
+        // Half-way through the show, smoothstep leaves about half the rise
+        // still to cover, so the popup is visibly on its way rather than
+        // already at rest.
+        assert!(rise(0.5, 96) > 4);
+        assert!(rise(0.5, 96) < rise(0.0, 96));
+    }
 }
