@@ -1,32 +1,43 @@
-//! Popup-owned DWM thumbnails; no capture workers or intermediate windows.
+//! Popup-owned DWM thumbnails and the Chromium rendering signal.
+
 use super::logic;
+use std::sync::Once;
 use std::time::Instant;
-use windows::Win32::Foundation::COLORREF;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
     DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, KillTimer, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
-    SetTimer, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, IsIconic, KillTimer, LWA_ALPHA, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetTimer, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, PCWSTR, w};
+
+/// Dock timer used for the popup fade.
 pub const TIMER: usize = 111;
+
 const SHOW_MS: u32 = 110;
 const HIDE_MS: u32 = 90;
-pub const SIGNAL_CLASS: windows::core::PCWSTR = w!("TaskListThumbnailWnd");
+const SIGNAL_CLASS: PCWSTR = w!("TaskListThumbnailWnd");
+
+/// A registered source and its latest pixel dimensions.
 struct Preview {
     id: isize,
     size: (usize, usize),
 }
+
+/// A reversible fade measured from a monotonic clock.
 #[derive(Clone, Copy)]
 struct Anim {
     started: Instant,
     from: f32,
     to: f32,
 }
+
+/// Popup-owned registrations and fade lifetime.
 #[derive(Default)]
 pub struct Thumbnails {
     previews: Vec<Option<Preview>>,
@@ -35,19 +46,23 @@ pub struct Thumbnails {
     targets: Vec<isize>,
     dpi: u32,
     owner: HWND,
+    /// Aspect-derived tile widths, in DIPs.
     pub widths: Vec<f32>,
+    /// Number of sources with room in the popup.
     pub visible: usize,
 }
+
 impl Thumbnails {
+    /// Creates an empty preview list.
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn matches(&self, targets: &[isize]) -> bool {
-        self.targets == targets
-    }
+
+    /// Whether there are any sources to animate.
     pub fn is_empty(&self) -> bool {
         self.targets.is_empty()
     }
+
     /// How far the previews are currently faded in.
     pub fn amount(&self) -> f32 {
         let Some(anim) = self.anim else { return 1.0 };
@@ -63,10 +78,12 @@ impl Thumbnails {
         anim.from + (anim.to - anim.from) * eased
     }
 
+    /// Whether the popup is fading towards hidden.
     pub fn animating_out(&self) -> bool {
         self.anim.is_some_and(|anim| anim.to == 0.0)
     }
 
+    /// Releases registrations, the signal window and the animation timer.
     pub fn close(&mut self) {
         for preview in self.previews.drain(..).flatten() {
             unsafe {
@@ -90,14 +107,18 @@ impl Thumbnails {
         self.anim = None;
         self.visible = 0;
     }
+
+    /// Minimized or unavailable sources use the application icon.
     pub fn fallback(&self, column: usize) -> bool {
         self.previews
             .get(column)
             .is_none_or(|p| p.as_ref().is_none_or(|p| p.size.0 == 0 || p.size.1 == 0))
     }
+
     /// The signal must be visible before registration so Chromium resumes painting.
     pub fn sync(&mut self, popup: HWND, targets: &[isize], dpi: u32) {
         if self.targets == targets && self.dpi == dpi {
+            self.refresh_sizes();
             return;
         }
         let amount = self.amount();
@@ -115,17 +136,18 @@ impl Thumbnails {
             return;
         }
         if let Ok(instance) = unsafe { GetModuleHandleW(None) } {
-            // Register lazily: title-only lists allocate no preview resources.
-            let class = windows::Win32::UI::WindowsAndMessaging::WNDCLASSEXW {
-                cbSize: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(signal_wndproc),
-                hInstance: instance.into(),
-                lpszClassName: SIGNAL_CLASS,
-                ..Default::default()
-            };
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::RegisterClassExW(&class);
-            }
+            // Register lazily, once per process; text lists allocate no resources.
+            static REGISTER: Once = Once::new();
+            REGISTER.call_once(|| {
+                let class = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(signal_wndproc),
+                    hInstance: instance.into(),
+                    lpszClassName: SIGNAL_CLASS,
+                    ..Default::default()
+                };
+                unsafe { RegisterClassExW(&class) };
+            });
             self.signal = unsafe {
                 CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
@@ -153,19 +175,37 @@ impl Thumbnails {
         for &target in targets {
             let preview = unsafe { DwmRegisterThumbnail(popup, HWND(target as _)) }
                 .ok()
-                .map(|id| {
-                    let size = unsafe { DwmQueryThumbnailSourceSize(id) }
-                        .ok()
-                        .map(|s| (s.cx.max(0) as usize, s.cy.max(0) as usize))
-                        .unwrap_or_default();
-                    Preview { id, size }
-                });
+                .map(|id| Preview { id, size: (0, 0) });
             let (w, h) = preview.as_ref().map(|p| p.size).unwrap_or_default();
             self.widths.push(logic::thumbnail_tile_width(w, h));
             self.previews.push(preview);
         }
+        self.refresh_sizes();
         self.place(popup, dpi, amount);
     }
+
+    /// Refreshes source sizes without replacing any DWM registration.
+    /// Returns whether the tile widths changed and require a new popup layout.
+    pub fn refresh_sizes(&mut self) -> bool {
+        let mut changed = false;
+        for (column, preview) in self.previews.iter_mut().enumerate() {
+            if let Some(preview) = preview {
+                preview.size = if unsafe { IsIconic(HWND(self.targets[column] as _)) }.as_bool() {
+                    (0, 0)
+                } else {
+                    unsafe { DwmQueryThumbnailSourceSize(preview.id) }
+                        .map(|s| (s.cx.max(0) as usize, s.cy.max(0) as usize))
+                        .unwrap_or_default()
+                };
+                let width = logic::thumbnail_tile_width(preview.size.0, preview.size.1);
+                changed |= self.widths[column] != width;
+                self.widths[column] = width;
+            }
+        }
+        changed
+    }
+
+    /// Positions live images; the popup's layered alpha alone controls fading.
     pub fn place(&mut self, popup: HWND, dpi: u32, amount: f32) {
         // Fade the existing popup surface and its DWM images on the same tick.
         if !self.targets.is_empty() {
@@ -181,10 +221,9 @@ impl Thumbnails {
         let scale = dpi as f32 / 96.0;
         for (column, preview) in self.previews.iter().enumerate() {
             let Some(preview) = preview else { continue };
-            let left = logic::thumbnail_left(&self.widths, column) + logic::THUMB_INSET;
-            let top = logic::THUMB_PAD + logic::THUMB_TITLE_H;
-            let width = ((self.widths[column] - 2.0 * logic::THUMB_INSET) * scale).round() as usize;
-            let height = (logic::THUMB_H * scale).round() as usize;
+            let [left, top, right, bottom] = logic::thumbnail_preview_rect(&self.widths, column, scale);
+            let width = ((right - left) * scale).round() as usize;
+            let height = ((bottom - top) * scale).round() as usize;
             let (w, h) = logic::preview_fit(preview.size.0, preview.size.1, width, height);
             let x = (left * scale).round() as i32 + (width - w) as i32 / 2;
             let y = (top * scale).round() as i32 + (height - h) as i32 / 2;
@@ -196,7 +235,7 @@ impl Thumbnails {
                     right: x + w as i32,
                     bottom: y + h as i32,
                 },
-                opacity: (255.0 * amount).round().clamp(0.0, 255.0) as u8,
+                opacity: 255,
                 fVisible: BOOL::from(column < self.visible && w > 0 && h > 0),
                 fSourceClientAreaOnly: BOOL(0),
                 ..Default::default()
@@ -204,6 +243,7 @@ impl Thumbnails {
             let _ = unsafe { DwmUpdateThumbnailProperties(preview.id, &properties) };
         }
     }
+
     /// Starts the fade in when the previews first appear.
     pub fn begin_show(&mut self, owner: HWND, popup: HWND, dpi: u32) {
         self.owner = owner;
@@ -279,6 +319,6 @@ impl Drop for Thumbnails {
 }
 
 /// The transparent Chromium signal has no rendering or input of its own.
-pub unsafe extern "system" fn signal_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }
+unsafe extern "system" fn signal_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }

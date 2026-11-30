@@ -362,6 +362,7 @@ impl Renderer {
         palette: &Palette,
         rows: &[String],
         hover: Option<usize>,
+        close_hover: Option<usize>,
         style: WindowRows<'_>,
         targets: &[isize],
         icon: Option<&Arc<IconPixels>>,
@@ -376,26 +377,16 @@ impl Renderer {
             let foreground = unsafe { GetForegroundWindow() }.0 as isize;
             for (index, row) in rows.iter().enumerate() {
                 let (mut line, highlight) = if let Some(p) = previews {
-                    let left = logic::thumbnail_left(&p.widths, index);
-                    let width = if index < targets.len() {
-                        p.widths[index]
-                    } else {
-                        logic::THUMB_MORE_W
-                    };
+                    let [left, top, right, bottom] =
+                        logic::thumbnail_rect(&p.widths[..targets.len()], index, dpi as f32 / 96.0);
                     (
-                        // The title row, centred on the 16 DIP icon before it.
                         rect(
-                            left + 28.0,
-                            logic::THUMB_PAD,
-                            left + width - logic::THUMB_TITLE_H,
-                            logic::THUMB_PAD + logic::THUMB_TITLE_H,
+                            left + logic::THUMB_TEXT_OFFSET,
+                            top,
+                            right - logic::THUMB_TITLE_H,
+                            top + logic::THUMB_TITLE_H,
                         ),
-                        rect(
-                            left,
-                            logic::THUMB_PAD,
-                            left + width,
-                            logic::THUMB_PAD + logic::THUMB_TILE_H,
-                        ),
+                        rect(left, top, right, bottom),
                     )
                 } else {
                     let top = logic::LIST_PAD.1 + index as f32 * logic::LIST_ROW;
@@ -410,61 +401,49 @@ impl Renderer {
                 if hover == Some(index) || (previews.is_some() && targets.get(index) == Some(&foreground)) {
                     let mut color = palette.row_selected;
                     if hover != Some(index) {
-                        color.a *= 0.5;
+                        color.a *= logic::THUMB_ACTIVE_ALPHA;
                     }
                     unsafe {
                         target.brush.SetColor(&color);
-                        target.rt.FillRoundedRectangle(&rounded(highlight, 5.0), &target.brush);
+                        let radius = if previews.is_some() {
+                            TILE_RADIUS
+                        } else {
+                            logic::LIST_RADIUS
+                        };
+                        target
+                            .rt
+                            .FillRoundedRectangle(&rounded(highlight, radius), &target.brush);
                     }
                 }
                 if let Some(p) = previews {
                     if index < targets.len() {
                         if let Some(pixels) = icon {
-                            let key = "window-list-icon".to_string();
-                            if target
-                                .bitmaps
-                                .get(&key)
-                                .is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels))
-                            {
-                                let bitmap = unsafe {
-                                    target.rt.CreateBitmap(
-                                        D2D_SIZE_U {
-                                            width: pixels.width,
-                                            height: pixels.height,
-                                        },
-                                        Some(pixels.bgra.as_ptr().cast()),
-                                        pixels.width * 4,
-                                        &D2D1_BITMAP_PROPERTIES {
-                                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                                            },
-                                            dpiX: 96.0,
-                                            dpiY: 96.0,
-                                        },
-                                    )
-                                }?;
-                                target.bitmaps.insert(key.clone(), (pixels.clone(), bitmap));
-                            }
-                            let bitmap = &target.bitmaps[&key].1;
-                            let left = highlight.left + 6.0;
-                            let top = logic::THUMB_PAD + 6.0;
+                            let bitmap = app_bitmap(target, "window-list-icon", pixels)?;
+                            let scale = dpi as f32 / 96.0;
+                            let left = highlight.left + logic::THUMB_INSET;
+                            let top = highlight.top + (logic::THUMB_TITLE_H - logic::THUMB_ICON) / 2.0;
                             unsafe {
                                 target.rt.DrawBitmap(
-                                    bitmap,
-                                    Some(&rect(left, top, left + 16.0, top + 16.0)),
+                                    &bitmap,
+                                    Some(&rect(left, top, left + logic::THUMB_ICON, top + logic::THUMB_ICON)),
                                     1.0,
                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                                     None,
                                 );
                             }
                             if p.fallback(index) {
-                                let x = (highlight.left + highlight.right - 48.0) / 2.0;
-                                let y = logic::THUMB_PAD + logic::THUMB_TITLE_H + (logic::THUMB_H - 48.0) / 2.0;
+                                // Never enlarge a small source bitmap, including at fractional DPI.
+                                let icon_size = (logic::THUMB_FALLBACK_ICON * scale)
+                                    .round()
+                                    .min(pixels.width.min(pixels.height) as f32)
+                                    / scale;
+                                let [left, top, right, bottom] = logic::thumbnail_preview_rect(&p.widths, index, scale);
+                                let x = (((left + right - icon_size) / 2.0) * scale).round() / scale;
+                                let y = (((top + bottom - icon_size) / 2.0) * scale).round() / scale;
                                 unsafe {
                                     target.rt.DrawBitmap(
-                                        bitmap,
-                                        Some(&rect(x, y, x + 48.0, y + 48.0)),
+                                        &bitmap,
+                                        Some(&rect(x, y, x + icon_size, y + icon_size)),
                                         1.0,
                                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                                         None,
@@ -473,26 +452,50 @@ impl Renderer {
                             }
                         }
                         if hover == Some(index) {
-                            unsafe {
-                                target.brush.SetColor(&D2D1_COLOR_F {
-                                    a: palette.text.a * 0.75,
-                                    ..palette.text
-                                });
+                            let [left, top, right, bottom] =
+                                logic::thumbnail_close_rect(&p.widths, index, dpi as f32 / 96.0);
+                            if close_hover == Some(index) {
+                                let inset = logic::THUMB_CLOSE_INSET;
+                                unsafe {
+                                    target.brush.SetColor(&palette.row_selected);
+                                    target.rt.FillRoundedRectangle(
+                                        &rounded(
+                                            rect(left + inset, top + inset, right - inset, bottom - inset),
+                                            TILE_RADIUS,
+                                        ),
+                                        &target.brush,
+                                    );
+                                }
                             }
-                            let right = highlight.right;
-                            let x = right - logic::THUMB_TITLE_H / 2.0;
-                            let y = logic::THUMB_PAD + logic::THUMB_TITLE_H / 2.0;
+                            unsafe {
+                                target.brush.SetColor(&palette.text);
+                            }
+                            let x = (left + right) / 2.0;
+                            let y = (top + bottom) / 2.0;
+                            let half = logic::THUMB_CLOSE_GLYPH;
                             unsafe {
                                 target.rt.DrawLine(
-                                    windows_numerics::Vector2 { X: x - 3.0, Y: y - 3.0 },
-                                    windows_numerics::Vector2 { X: x + 3.0, Y: y + 3.0 },
+                                    windows_numerics::Vector2 {
+                                        X: x - half,
+                                        Y: y - half,
+                                    },
+                                    windows_numerics::Vector2 {
+                                        X: x + half,
+                                        Y: y + half,
+                                    },
                                     &target.brush,
                                     1.0,
                                     None,
                                 );
                                 target.rt.DrawLine(
-                                    windows_numerics::Vector2 { X: x + 3.0, Y: y - 3.0 },
-                                    windows_numerics::Vector2 { X: x - 3.0, Y: y + 3.0 },
+                                    windows_numerics::Vector2 {
+                                        X: x + half,
+                                        Y: y - half,
+                                    },
+                                    windows_numerics::Vector2 {
+                                        X: x - half,
+                                        Y: y + half,
+                                    },
                                     &target.brush,
                                     1.0,
                                     None,
@@ -501,12 +504,21 @@ impl Renderer {
                         }
                     } else {
                         // "+N more" lines up with the titles beside it.
-                        line.left = highlight.left + 10.0;
-                        line.right = highlight.right - 6.0;
+                        line.left = highlight.left + logic::THUMB_MORE_TEXT_INSET;
+                        line.right = highlight.right - logic::THUMB_INSET;
                     }
                 }
                 unsafe {
-                    target.brush.SetColor(&palette.text);
+                    let color = if previews.is_some() && hover != Some(index) && targets.get(index) != Some(&foreground)
+                    {
+                        D2D1_COLOR_F {
+                            a: palette.text.a * logic::THUMB_MUTED_ALPHA,
+                            ..palette.text
+                        }
+                    } else {
+                        palette.text
+                    };
+                    target.brush.SetColor(&color);
                 }
                 let wide: Vec<u16> = row.encode_utf16().collect();
                 unsafe {
@@ -675,6 +687,32 @@ const DESKTOP_DOT: f32 = 6.0;
 const DESKTOP_DOT_CURRENT: f32 = 16.0;
 const DESKTOP_GAP: f32 = 5.0;
 const DESKTOP_LABEL_GAP: f32 = 9.0;
+
+/// Reuses an app bitmap until its pixel allocation or render target changes.
+fn app_bitmap(target: &mut Target, key: &str, pixels: &Arc<IconPixels>) -> Result<ID2D1Bitmap> {
+    if target.bitmaps.get(key).is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels)) {
+        let bitmap = unsafe {
+            target.rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: pixels.width,
+                    height: pixels.height,
+                },
+                Some(pixels.bgra.as_ptr().cast()),
+                pixels.width * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                },
+            )
+        }?;
+        target.bitmaps.insert(key.to_string(), (pixels.clone(), bitmap));
+    }
+    Ok(target.bitmaps[key].1.clone())
+}
 
 fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     D2D_RECT_F {
@@ -877,28 +915,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 .get_key_value(&item.app.id)
                 .or_else(|| fallback.as_ref().and_then(|key| icons.get_key_value(key)));
             if let Some((key, pixels)) = icon {
-                let stale = target.bitmaps.get(key).is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels));
-                if stale {
-                    let bitmap = target.rt.CreateBitmap(
-                        D2D_SIZE_U {
-                            width: pixels.width,
-                            height: pixels.height,
-                        },
-                        Some(pixels.bgra.as_ptr().cast()),
-                        pixels.width * 4,
-                        &D2D1_BITMAP_PROPERTIES {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: 96.0,
-                            dpiY: 96.0,
-                        },
-                    )?;
-                    target.bitmaps.insert(key.clone(), (pixels.clone(), bitmap));
-                }
+                let bitmap = app_bitmap(target, key, pixels)?;
                 target.rt.DrawBitmap(
-                    &target.bitmaps[key].1,
+                    &bitmap,
                     Some(&icon_rect),
                     1.0,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,

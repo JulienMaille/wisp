@@ -750,6 +750,8 @@ pub const CLOCK_W: f32 = 88.0;
 pub const LIST_PAD: (f32, f32) = (7.0, 3.0);
 pub const LIST_ROW: f32 = 22.0;
 pub const LIST_TEXT_MAX: f32 = 280.0;
+/// Text-list row highlight radius, in DIPs.
+pub const LIST_RADIUS: f32 = 5.0;
 /// Live window previews, in DIPs: previews sit side by side with titles above.
 pub const THUMB_MIN_W: f32 = 144.0;
 pub const THUMB_MAX_W: f32 = 260.0;
@@ -760,6 +762,49 @@ pub const THUMB_TILE_H: f32 = THUMB_H + THUMB_TITLE_H + THUMB_INSET;
 /// The overflow tile is text only, so it need not be as wide as a preview.
 pub const THUMB_MORE_W: f32 = 76.0;
 pub const THUMB_PAD: f32 = 6.0;
+/// Title chrome and fallback icon metrics, in DIPs.
+pub const THUMB_TEXT_OFFSET: f32 = 28.0;
+pub const THUMB_ICON: f32 = 16.0;
+pub const THUMB_FALLBACK_ICON: f32 = 48.0;
+pub const THUMB_DEFAULT_W: f32 = 200.0;
+pub const THUMB_CLOSE_GLYPH: f32 = 3.0;
+pub const THUMB_CLOSE_INSET: f32 = 3.0;
+pub const THUMB_MORE_TEXT_INSET: f32 = 10.0;
+pub const THUMB_MUTED_ALPHA: f32 = 0.75;
+pub const THUMB_ACTIVE_ALPHA: f32 = 0.5;
+
+/// Snaps all edges to physical pixels, returning DIPs for Direct2D and hits.
+pub fn thumbnail_snap(edges: [f32; 4], scale: f32) -> [f32; 4] {
+    edges.map(|edge| (edge * scale).round() / scale)
+}
+
+/// Tile bounds, including the overflow tile when column equals widths.len().
+pub fn thumbnail_rect(widths: &[f32], column: usize, scale: f32) -> [f32; 4] {
+    let left = thumbnail_left(widths, column);
+    let width = widths.get(column).copied().unwrap_or(THUMB_MORE_W);
+    thumbnail_snap([left, THUMB_PAD, left + width, THUMB_PAD + THUMB_TILE_H], scale)
+}
+
+/// Image area shares the tile's snapped edges with rendering and DWM placement.
+pub fn thumbnail_preview_rect(widths: &[f32], column: usize, scale: f32) -> [f32; 4] {
+    let [left, top, right, bottom] = thumbnail_rect(widths, column, scale);
+    thumbnail_snap(
+        [
+            left + THUMB_INSET,
+            top + THUMB_TITLE_H,
+            right - THUMB_INSET,
+            bottom - THUMB_INSET,
+        ],
+        scale,
+    )
+}
+
+/// Close target occupies the title's trailing square.
+pub fn thumbnail_close_rect(widths: &[f32], column: usize, scale: f32) -> [f32; 4] {
+    let [_, top, right, _] = thumbnail_rect(widths, column, scale);
+    thumbnail_snap([right - THUMB_TITLE_H, top, right, top + THUMB_TITLE_H], scale)
+}
+
 /// Physical width of the variable-width tiles and optional overflow tile.
 pub fn thumbnail_width(widths: &[f32], more: bool, scale: f32) -> i32 {
     let dip = widths.iter().sum::<f32>()
@@ -784,25 +829,30 @@ pub fn preview_fit(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize)
 pub fn thumbnail_left(widths: &[f32], column: usize) -> f32 {
     THUMB_PAD + widths.iter().take(column).sum::<f32>() + column as f32 * THUMB_PAD
 }
+
+/// Aspect-derived tile width, bounded for narrow and wide sources.
 pub fn thumbnail_tile_width(w: usize, h: usize) -> f32 {
     if w == 0 || h == 0 {
-        return 200.0;
+        return THUMB_DEFAULT_W;
     }
     (THUMB_H * w as f32 / h as f32 + 2.0 * THUMB_INSET).clamp(THUMB_MIN_W, THUMB_MAX_W)
 }
+
 /// Hit testing excludes padding, gaps and the overflow tile.
-pub fn thumbnail_hit(x: f32, y: f32, widths: &[f32]) -> Option<usize> {
-    if !(THUMB_PAD..THUMB_PAD + THUMB_TILE_H).contains(&y) {
-        return None;
-    }
-    widths.iter().enumerate().find_map(|(i, w)| {
-        let left = thumbnail_left(widths, i);
-        (x >= left && x < left + w).then_some(i)
+pub fn thumbnail_hit(x: f32, y: f32, widths: &[f32], scale: f32) -> Option<usize> {
+    (0..widths.len()).find(|&column| {
+        let [left, top, right, bottom] = thumbnail_rect(widths, column, scale);
+        (left..right).contains(&x) && (top..bottom).contains(&y)
     })
 }
-pub fn thumbnail_close_hit(x: f32, y: f32, widths: &[f32], column: usize) -> bool {
-    let right = thumbnail_left(widths, column) + widths[column];
-    (right - THUMB_TITLE_H..right).contains(&x) && (THUMB_PAD..THUMB_PAD + THUMB_TITLE_H).contains(&y)
+
+/// Only actual window tiles have a close target; overflow is never actionable.
+pub fn thumbnail_close_hit(x: f32, y: f32, widths: &[f32], column: usize, scale: f32) -> bool {
+    if column >= widths.len() {
+        return false;
+    }
+    let [left, top, right, bottom] = thumbnail_close_rect(widths, column, scale);
+    (left..right).contains(&x) && (top..bottom).contains(&y)
 }
 
 /// Physical-pixel height of a preview popup: one tile plus both paddings.
@@ -820,6 +870,7 @@ pub fn thumbnail_columns(available: i32, scale: f32, widths: &[f32]) -> usize {
         .find(|&n| thumbnail_width(&widths[..n], true, scale) <= available)
         .unwrap_or(0)
 }
+
 /// Whole rows that fit in a physical-pixel height, including both DIP paddings.
 /// The popup rounds to whole physical pixels at fractional scales.
 fn list_rows(available: i32, scale: f32, padding: f32, row: f32) -> usize {
@@ -1600,13 +1651,13 @@ mod tests {
     #[test]
     fn preview_geometry_and_close_hits() {
         let widths = [144.0, 260.0];
-        assert_eq!(thumbnail_hit(6.0, 6.0, &widths), Some(0));
-        assert_eq!(thumbnail_hit(150.0, 6.0, &widths), None);
-        assert_eq!(thumbnail_hit(156.0, 6.0, &widths), Some(1));
-        assert_eq!(thumbnail_hit(416.0, 6.0, &widths), None);
-        assert_eq!(thumbnail_hit(6.0, 0.0, &widths), None);
-        assert!(thumbnail_close_hit(149.0, 7.0, &widths, 0));
-        assert!(!thumbnail_close_hit(149.0, 40.0, &widths, 0));
+        assert_eq!(thumbnail_hit(6.0, 6.0, &widths, 1.0), Some(0));
+        assert_eq!(thumbnail_hit(150.0, 6.0, &widths, 1.0), None);
+        assert_eq!(thumbnail_hit(156.0, 6.0, &widths, 1.0), Some(1));
+        assert_eq!(thumbnail_hit(416.0, 6.0, &widths, 1.0), None);
+        assert_eq!(thumbnail_hit(6.0, 0.0, &widths, 1.0), None);
+        assert!(thumbnail_close_hit(149.0, 7.0, &widths, 0, 1.0));
+        assert!(!thumbnail_close_hit(149.0, 40.0, &widths, 0, 1.0));
         assert_eq!(thumbnail_tile_width(0, 0), 200.0);
         assert_eq!(thumbnail_tile_width(100, 900), THUMB_MIN_W);
         assert_eq!(thumbnail_tile_width(900, 100), THUMB_MAX_W);
