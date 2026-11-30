@@ -1661,6 +1661,69 @@ mod tests {
         assert_eq!(thumbnail_tile_width(0, 0), 200.0);
         assert_eq!(thumbnail_tile_width(100, 900), THUMB_MIN_W);
         assert_eq!(thumbnail_tile_width(900, 100), THUMB_MAX_W);
+        assert_eq!(thumbnail_tile_width(0, 100), THUMB_DEFAULT_W);
+        assert_eq!(thumbnail_tile_width(100, 0), THUMB_DEFAULT_W);
+        assert_eq!(thumbnail_tile_width(1600, 900), 212.0);
+    }
+
+    #[test]
+    fn preview_pixels_agree_with_tile_close_and_image_bounds() {
+        // Real aspect ratios produce fractional widths even before DPI scaling.
+        let widths = [thumbnail_tile_width(1366, 768), thumbnail_tile_width(1024, 768)];
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for column in 0..widths.len() {
+                let tile = thumbnail_rect(&widths, column, scale);
+                let image = thumbnail_preview_rect(&widths, column, scale);
+                let close = thumbnail_close_rect(&widths, column, scale);
+                for edges in [tile, image, close] {
+                    for edge in edges {
+                        assert!((edge * scale - (edge * scale).round()).abs() < 0.001);
+                    }
+                }
+                let [left, top, right, bottom] = tile.map(|edge| (edge * scale).round() as i32);
+                let [cl, ct, cr, cb] = close.map(|edge| (edge * scale).round() as i32);
+                // Compare every physical pixel across the title, including its boundaries.
+                for x in left - 1..=right {
+                    for y in [top - 1, top, cb - 1, cb, bottom - 1, bottom] {
+                        let x_dip = x as f32 / scale;
+                        let y_dip = y as f32 / scale;
+                        assert_eq!(
+                            thumbnail_hit(x_dip, y_dip, &widths, scale) == Some(column),
+                            (left..right).contains(&x) && (top..bottom).contains(&y)
+                        );
+                        assert_eq!(
+                            thumbnail_close_hit(x_dip, y_dip, &widths, column, scale),
+                            (cl..cr).contains(&x) && (ct..cb).contains(&y)
+                        );
+                    }
+                }
+                let [il, it, ir, ib] = image.map(|edge| (edge * scale).round() as i32);
+                assert!(il >= left && ir <= right && it >= top && ib <= bottom);
+                assert!(il < ir && it < ib);
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_has_no_tile_or_close_action() {
+        let widths = [THUMB_MIN_W, THUMB_MAX_W];
+        for scale in [1.0, 1.25, 1.5] {
+            let available = thumbnail_width(&widths[..1], true, scale);
+            let count = thumbnail_columns(available, scale, &widths);
+            assert_eq!(count, 1);
+            let visible = &widths[..count];
+            let [left, top, right, bottom] = thumbnail_rect(visible, count, scale);
+            assert!((right * scale).round() as i32 <= available);
+            let (x, y) = ((left + right) / 2.0, (top + bottom) / 2.0);
+            assert_eq!(thumbnail_hit(x, y, visible, scale), None);
+            assert!(!thumbnail_close_hit(right - 1.0, top + 1.0, visible, count, scale));
+            assert_eq!(
+                thumbnail_columns(thumbnail_width(&widths[..1], true, scale) - 1, scale, &widths),
+                0
+            );
+        }
+        assert_eq!(thumbnail_columns(0, 1.0, &[]), 0);
+        assert!(!thumbnail_close_hit(0.0, 0.0, &[], 0, 1.0));
     }
 
     #[test]
