@@ -262,6 +262,9 @@ pub fn run() -> Result<()> {
 
         // Config::load creates the config on first run.
         let first_run = !Config::path().exists();
+        if let Err(error) = Config::adopt_previews() {
+            eprintln!("Window previews default: {error}");
+        }
         let (config, config_error) = Config::load();
         let (events_tx, events_rx) = channel();
         let (files_tx, files_rx) = channel();

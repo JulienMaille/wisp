@@ -2,6 +2,12 @@
 
 User-facing changes in each release. Each release on GitHub lists these notes and its pull requests.
 
+## Unreleased
+
+### Changes
+
+- Window previews are now the default **Window list**, also for configs still on the old default. To go back, choose **Titles, for multiple windows** in Settings.
+
 ## 0.9.1 - 2026-11-30
 
 ### New

@@ -472,9 +472,9 @@ impl Settings {
                 pins > 0,
             );
             let choices = vec![
-                ("multiple".into(), "Only for multiple windows".into()),
-                ("always".into(), "Always".into()),
-                ("thumbnails".into(), "Previews for every app".into()),
+                ("thumbnails".into(), "Previews".into()),
+                ("multiple".into(), "Titles, for multiple windows".into()),
+                ("always".into(), "Titles, always".into()),
                 ("off".into(), "Off".into()),
             ];
             let selected = choices.iter().position(|(v, _)| v == &c.window_list).unwrap_or(0);
@@ -2207,7 +2207,7 @@ mod tests {
         assert!(c.dock_dodge_windows);
         assert!(!c.dock_search_button);
         assert_eq!(c.dock_icon_size, 40);
-        assert_eq!(c.window_list, "always");
+        assert_eq!(c.window_list, "multiple");
         assert!(!c.hide_taskbar);
         assert_eq!(c.position, "center");
         assert!(!c.check_for_updates);
@@ -2222,7 +2222,7 @@ mod tests {
     fn window_list_choices_cycle_through_previews_and_off() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
-        for expected in ["always", "thumbnails", "off", "multiple"] {
+        for expected in ["multiple", "always", "off", "thumbnails"] {
             activate(&mut s, "window_list", 1);
             assert_eq!(s.store.load().unwrap().window_list, expected);
         }

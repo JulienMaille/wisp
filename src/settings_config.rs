@@ -402,7 +402,7 @@ mod tests {
         assert!(!old.dock && !old.hide_taskbar);
         assert_eq!(old.position, "center");
         assert_eq!(old.max_results, config.max_results);
-        assert_eq!(config.window_list, "multiple");
+        assert_eq!(config.window_list, "thumbnails");
         assert_eq!(Config::from_document(&DEFAULT_CONFIG.parse().unwrap()).unwrap(), config);
     }
 

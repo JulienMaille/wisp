@@ -9,6 +9,10 @@ use crate::util;
 
 use crate::config_write as write;
 
+/// Created once `window_list` moved from "multiple" to previews, so a later
+/// choice of "multiple" stays.
+const PREVIEWS_MARKER: &str = "window-list-previews";
+
 /// Native Settings uses the same defaults.
 const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
 /// Values for missing keys that differ from the default config, shared with native Settings.
@@ -43,9 +47,9 @@ pub enum Position {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum WindowListMode {
-    #[default]
     Multiple,
     Always,
+    #[default]
     Thumbnails,
     Off,
 }
@@ -173,6 +177,31 @@ impl Config {
         Ok(config)
     }
 
+    /// Moves a config still on the old default window list, "multiple", to
+    /// previews. Runs once per install; comments are kept.
+    pub fn adopt_previews() -> Result<(), String> {
+        Self::adopt_previews_at(&Self::path(), &util::data_dir().join(PREVIEWS_MARKER))
+    }
+
+    fn adopt_previews_at(path: &std::path::Path, marker: &std::path::Path) -> Result<(), String> {
+        if marker.exists() {
+            return Ok(());
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let mut doc: toml_edit::DocumentMut =
+                    text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
+                if doc.get("window_list").and_then(|value| value.as_str()) == Some("multiple") {
+                    write::replace(&mut doc, "window_list", "thumbnails".into());
+                    write::save(path, &doc)?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot read config.toml: {error}")),
+        }
+        std::fs::write(marker, "").map_err(|error| error.to_string())
+    }
+
     /// Rereads the user's file and edits only the row order, preserving comments.
     pub fn save_order(names: &[&str]) -> Result<(), String> {
         Self::write_order(&Self::path(), names)
@@ -268,11 +297,11 @@ mod tests {
     fn configs_with_removed_settings_still_load() {
         let config = Config::parse("dock = true\ndock_apps = ['old.app']").unwrap();
         assert!(config.dock);
-        assert_eq!(config.window_list, super::WindowListMode::Multiple);
+        assert_eq!(config.window_list, super::WindowListMode::Thumbnails);
     }
 
     #[test]
-    fn window_list_modes_deserialize_and_older_config_defaults_to_multiple() {
+    fn window_list_modes_deserialize_and_older_config_defaults_to_previews() {
         for (value, expected) in [
             ("multiple", super::WindowListMode::Multiple),
             ("always", super::WindowListMode::Always),
@@ -282,6 +311,49 @@ mod tests {
             let config = Config::parse(&format!("window_list = '{value}'")).unwrap();
             assert_eq!(config.window_list, expected);
         }
+    }
+
+    #[test]
+    fn the_old_default_window_list_moves_to_previews_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, marker) = (dir.path().join("config.toml"), dir.path().join("marker"));
+        std::fs::write(
+            &path,
+            "# mine
+window_list = \"multiple\" # titles
+",
+        )
+        .unwrap();
+        Config::adopt_previews_at(&path, &marker).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine") && text.contains("window_list = \"thumbnails\""));
+        // Choosing titles again afterwards sticks.
+        std::fs::write(
+            &path,
+            "window_list = \"multiple\"
+",
+        )
+        .unwrap();
+        Config::adopt_previews_at(&path, &marker).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "window_list = \"multiple\"
+"
+        );
+        // Other choices are left alone.
+        let other = dir.path().join("other.toml");
+        std::fs::write(
+            &other,
+            "window_list = \"off\"
+",
+        )
+        .unwrap();
+        Config::adopt_previews_at(&other, &dir.path().join("marker2")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            "window_list = \"off\"
+"
+        );
     }
 
     #[test]
