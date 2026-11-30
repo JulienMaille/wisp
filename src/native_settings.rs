@@ -2219,6 +2219,16 @@ mod tests {
         assert!(saved.contains("unknown=42"));
     }
     #[test]
+    fn window_list_choices_cycle_through_previews_and_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        for expected in ["always", "thumbnails", "off", "multiple"] {
+            activate(&mut s, "window_list", 1);
+            assert_eq!(s.store.load().unwrap().window_list, expected);
+        }
+    }
+
+    #[test]
     fn general_status_transfer_shortcut_validation_and_screen_choice_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));

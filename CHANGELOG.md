@@ -4,6 +4,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### New
+
+- The dock can show live window previews when Window list is set to Previews for every app.
+
 ### Fixes
 
 - Turning off **Launcher at the bottom** or **Show the dock** no longer leaves a still picture of the old dock at the bottom of the screen, which stayed there even while autohide hid the new dock. (#141)
