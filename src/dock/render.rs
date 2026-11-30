@@ -204,7 +204,7 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
             w!("en-us"),
         )?;
         thumb_row.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        thumb_row.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        thumb_row.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         thumb_row.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         let trimming = DWRITE_TRIMMING {
             granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -383,9 +383,10 @@ impl Renderer {
                         logic::THUMB_MORE_W
                     };
                     (
+                        // The title row, centred on the 16 DIP icon before it.
                         rect(
-                            left + 26.0,
-                            logic::THUMB_PAD + 5.0,
+                            left + 28.0,
+                            logic::THUMB_PAD,
                             left + width - logic::THUMB_TITLE_H,
                             logic::THUMB_PAD + logic::THUMB_TITLE_H,
                         ),
@@ -473,7 +474,10 @@ impl Renderer {
                         }
                         if hover == Some(index) {
                             unsafe {
-                                target.brush.SetColor(&palette.text);
+                                target.brush.SetColor(&D2D1_COLOR_F {
+                                    a: palette.text.a * 0.75,
+                                    ..palette.text
+                                });
                             }
                             let right = highlight.right;
                             let x = right - logic::THUMB_TITLE_H / 2.0;
@@ -496,7 +500,9 @@ impl Renderer {
                             }
                         }
                     } else {
-                        line = highlight;
+                        // "+N more" lines up with the titles beside it.
+                        line.left = highlight.left + 10.0;
+                        line.right = highlight.right - 6.0;
                     }
                 }
                 unsafe {
