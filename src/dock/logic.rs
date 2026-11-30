@@ -766,6 +766,28 @@ pub fn thumbnail_width(tiles: usize, more: bool, scale: f32) -> i32 {
     (dip * scale).ceil() as i32
 }
 
+/// Fits a source inside a preview without stretching; zero dimensions have no image.
+pub fn preview_fit(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return (0, 0);
+    }
+    let ratio = (dw as f64 / sw as f64).min(dh as f64 / sh as f64);
+    (
+        ((sw as f64 * ratio).round() as usize).clamp(1, dw),
+        ((sh as f64 * ratio).round() as usize).clamp(1, dh),
+    )
+}
+
+/// Preview hit testing excludes padding, gaps and the overflow tile.
+pub fn thumbnail_hit(x: f32, y: f32, count: usize) -> Option<usize> {
+    if !(THUMB_PAD..THUMB_PAD + THUMB_TILE_H).contains(&y) || x < THUMB_PAD {
+        return None;
+    }
+    let offset = x - THUMB_PAD;
+    let column = (offset / (THUMB_W + THUMB_PAD)) as usize;
+    (column < count && offset % (THUMB_W + THUMB_PAD) < THUMB_W).then_some(column)
+}
+
 /// Physical-pixel height of a preview popup: one tile plus both paddings.
 pub fn thumbnail_height(scale: f32) -> i32 {
     ((THUMB_TILE_H + 2.0 * THUMB_PAD) * scale).ceil() as i32
@@ -1547,6 +1569,36 @@ mod tests {
         ] {
             assert_eq!(window_list_rows(available, scale, padding), expected);
         }
+    }
+
+    #[test]
+    fn preview_fit_preserves_portrait_landscape_and_empty_sources() {
+        assert_eq!(preview_fit(1920, 1080, 200, 112), (199, 112));
+        assert_eq!(preview_fit(100, 200, 200, 112), (56, 112));
+        assert_eq!(preview_fit(100, 100, 200, 112), (112, 112));
+        assert_eq!(preview_fit(0, 100, 200, 112), (0, 0));
+        assert_eq!(preview_fit(100, 100, 0, 112), (0, 0));
+    }
+
+    #[test]
+    fn preview_hits_exclude_gaps_padding_overflow_and_outside() {
+        assert_eq!(thumbnail_hit(THUMB_PAD, THUMB_PAD, 2), Some(0));
+        assert_eq!(thumbnail_hit(THUMB_PAD + THUMB_W, THUMB_PAD, 2), None);
+        assert_eq!(thumbnail_hit(2.0 * THUMB_PAD + THUMB_W, THUMB_PAD, 2), Some(1));
+        assert_eq!(thumbnail_hit(2.0 * THUMB_PAD + THUMB_W, THUMB_PAD, 1), None);
+        assert_eq!(thumbnail_hit(-1.0, THUMB_PAD, 2), None);
+        assert_eq!(thumbnail_hit(THUMB_PAD, 0.0, 2), None);
+        assert_eq!(thumbnail_hit(THUMB_PAD, THUMB_PAD + THUMB_TILE_H, 2), None);
+        assert_eq!(thumbnail_hit(THUMB_PAD, THUMB_PAD, 0), None);
+    }
+
+    #[test]
+    fn window_order_survives_focus_close_and_new_instances() {
+        let initial = stable_order(vec![10, 20], vec![20, 10, 30], |a, b| a == b);
+        assert_eq!(initial, [10, 20, 30]);
+        let closed = stable_order(initial, vec![30, 10], |a, b| a == b);
+        assert_eq!(closed, [10, 30]);
+        assert_eq!(stable_order(closed, vec![20, 30, 10], |a, b| a == b), [10, 30, 20]);
     }
 
     #[test]

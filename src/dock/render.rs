@@ -26,7 +26,7 @@ const LOWER: (f32, f32) = (28.0, 48.0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WindowRows {
     Titles,
-    Previews,
+    Previews { targets: usize },
 }
 
 struct Target {
@@ -357,6 +357,12 @@ impl Renderer {
         }
     }
 
+    pub fn clear_captures(&mut self) {
+        if let Some(target) = &mut self.target {
+            target.captures.clear();
+        }
+    }
+
     /// Draws an app's windows as a list, or as labels under live DWM previews.
     /// The previews live in top-level host windows above this surface.
     #[allow(clippy::too_many_arguments)]
@@ -373,12 +379,33 @@ impl Renderer {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
-            let previews = style == WindowRows::Previews;
-            let more = previews && rows.last().is_some_and(|row| row.starts_with('+'));
-            let tiles = rows.len() - usize::from(more);
+            let previews = matches!(style, WindowRows::Previews { .. });
+            let tiles = match style {
+                WindowRows::Previews { targets } => targets.min(rows.len()),
+                WindowRows::Titles => rows.len(),
+            };
+            let more = previews && tiles < rows.len();
             if previews {
                 let pad = logic::THUMB_PAD;
                 let step = logic::THUMB_W + pad;
+                target
+                    .captures
+                    .retain(|column, _| captures.iter().any(|(c, _)| c == column));
+                // This remains visible when capture is unavailable or a window is minimized.
+                for column in 0..tiles {
+                    let left = pad + column as f32 * step;
+                    unsafe {
+                        target.brush.SetColor(&palette.text);
+                        target.rt.DrawText(
+                            &"Preview unavailable".encode_utf16().collect::<Vec<_>>(),
+                            &formats.row,
+                            &rect(left, pad, left + logic::THUMB_W, pad + logic::THUMB_H),
+                            &target.brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
                 for &(column, ref pixels) in captures {
                     let stale = target
                         .captures

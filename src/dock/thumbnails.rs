@@ -6,7 +6,7 @@
 //! A layered overlay above them tints the hovered tile like the taskbar does.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -17,9 +17,10 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, COLOR_WINDOW, EndPaint, FillRect
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-    HTTRANSPARENT, HWND_TOPMOST, IsWindow, KillTimer, LWA_ALPHA, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_NCHITTEST, WM_PAINT,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    HTTRANSPARENT, HWND_TOPMOST, IsIconic, IsWindow, KillTimer, LWA_ALPHA, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_NCHITTEST,
+    WM_PAINT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
@@ -39,9 +40,6 @@ const RISE: f32 = 4.0;
 const HOST_INSET: f32 = 2.0;
 /// Alpha of the layered hover wash over a preview, out of 255.
 const HOVER_ALPHA: u8 = 18;
-/// A hovering icon can wobble between neighbouring slots while the dock moves.
-pub const DEBOUNCE: Duration = Duration::from_millis(180);
-
 struct Preview {
     id: isize,
     host: HWND,
@@ -69,7 +67,9 @@ pub struct Thumbnails {
     /// Cached source handles, so an unchanged hover does not rebuild hosts.
     targets: Vec<isize>,
     base: RECT,
-    last_show: Option<Instant>,
+    minimized: Vec<bool>,
+    dpi: u32,
+    owner: HWND,
 }
 
 impl Default for Thumbnails {
@@ -83,12 +83,14 @@ impl Thumbnails {
         Self {
             previews: Vec::new(),
             captures: Vec::new(),
-            capture: super::capture::Capture::new(),
+            capture: None,
             overlay: HWND::default(),
             anim: None,
             targets: Vec::new(),
             base: RECT::default(),
-            last_show: None,
+            minimized: Vec::new(),
+            dpi: 0,
+            owner: HWND::default(),
         }
     }
 
@@ -96,24 +98,19 @@ impl Thumbnails {
         self.previews.is_empty() && self.captures.is_empty()
     }
 
-    /// Latest frames, keyed by tile column, for the renderer to draw.
-    /// PrintWindow runs on this STA thread: Chromium returns black from the
-    /// WGC worker's MTA thread. WGC frames are the fallback.
-    pub fn captures(&mut self, dpi: u32) -> Vec<(usize, Arc<IconPixels>)> {
-        let Some(capture) = &mut self.capture else {
+    /// Latest bounded worker frames, keyed by tile column.
+    pub fn captures(&self) -> Vec<(usize, Arc<IconPixels>)> {
+        let Some(capture) = &self.capture else {
             return Vec::new();
         };
-        capture.poll();
-        let scale = dpi as f32 / 96.0;
-        let width = (logic::THUMB_W * scale).round().max(1.0) as u32;
-        let height = (logic::THUMB_H * scale).round().max(1.0) as u32;
         self.captures
             .iter()
             .filter_map(|&(column, hwnd)| {
-                super::capture::print_window(hwnd, width, height)
-                    .map(Arc::new)
-                    .or_else(|| capture.frame(hwnd))
-                    .map(|pixels| (column, pixels))
+                let source = HWND(hwnd as _);
+                if !unsafe { IsWindow(Some(source)) }.as_bool() || unsafe { IsIconic(source) }.as_bool() {
+                    return None;
+                }
+                capture.frame(hwnd).map(|pixels| (column, pixels))
             })
             .collect()
     }
@@ -137,23 +134,8 @@ impl Thumbnails {
         self.anim.is_some_and(|anim| anim.to == 0.0)
     }
 
-    pub fn last_show(&self) -> Option<Instant> {
-        self.last_show
-    }
-
-    pub fn note_show(&mut self) {
-        self.last_show = Some(Instant::now());
-    }
-
     pub fn set_base(&mut self, base: RECT) {
         self.base = base;
-    }
-
-    /// Reports capture failures when probing with `WISP_DEBUG_THUMBS=1`.
-    pub(crate) fn debug(what: &str, error: &windows::core::Error) {
-        if std::env::var_os("WISP_DEBUG_THUMBS").is_some() {
-            eprintln!("Dock thumbnails: {what}: {error}");
-        }
     }
 
     /// Drops every live preview.
@@ -164,27 +146,37 @@ impl Thumbnails {
                 let _ = DestroyWindow(preview.host);
             }
         }
-        if let Some(capture) = &mut self.capture {
-            capture.clear();
-        }
-        self.captures.clear();
-        if !self.overlay.is_invalid() {
+        self.capture = None;
+        if !self.owner.is_invalid() {
             unsafe {
-                let _ = ShowWindow(self.overlay, SW_HIDE);
+                let _ = KillTimer(Some(self.owner), TIMER);
             }
         }
+        if !self.overlay.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.overlay);
+            }
+            self.overlay = HWND::default();
+        }
+        self.captures.clear();
         self.targets.clear();
         self.anim = None;
-        self.last_show = None;
+        self.minimized.clear();
     }
 
     /// Rebuilds previews only when the set of source windows changed.
     pub fn sync(&mut self, popup: HWND, targets: &[isize], dpi: u32) {
-        if self.targets == targets {
+        let minimized: Vec<_> = targets
+            .iter()
+            .map(|&target| unsafe { IsIconic(HWND(target as _)) }.as_bool())
+            .collect();
+        if self.targets == targets && self.dpi == dpi && self.minimized == minimized {
             return;
         }
         self.clear();
         self.targets = targets.to_vec();
+        self.dpi = dpi;
+        self.minimized = minimized;
         let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else {
             return;
         };
@@ -193,14 +185,17 @@ impl Thumbnails {
         let frame_h = (logic::THUMB_H * scale).round().max(1.0) as u32;
         for (column, &target) in targets.iter().enumerate() {
             let source = HWND(target as _);
-            // DWM can preview minimized windows too, as the taskbar does.
-            if !unsafe { IsWindow(Some(source)) }.as_bool() {
+            // Minimized windows use the title fallback.
+            if !unsafe { IsWindow(Some(source)) }.as_bool() || unsafe { IsIconic(source) }.as_bool() {
                 continue;
             }
             // Chromium-style windows have no redirection bitmap; DWM shows
             // black for them, so use WGC instead.
             let style = unsafe { GetWindowLongPtrW(source, GWL_EXSTYLE) };
             if style & (WS_EX_NOREDIRECTIONBITMAP.0 as isize) != 0 {
+                if self.capture.is_none() {
+                    self.capture = super::capture::Capture::new();
+                }
                 if let Some(capture) = &mut self.capture {
                     capture.start(target, popup.0 as usize, frame_w, frame_h);
                 }
@@ -228,12 +223,9 @@ impl Thumbnails {
             };
             match unsafe { DwmRegisterThumbnail(host, source) } {
                 Ok(id) => self.previews.push(Preview { id, host, column }),
-                Err(error) => {
-                    Self::debug("register", &error);
-                    unsafe {
-                        let _ = DestroyWindow(host);
-                    }
-                }
+                Err(_) => unsafe {
+                    let _ = DestroyWindow(host);
+                },
             }
         }
         if self.overlay.is_invalid() {
@@ -310,8 +302,7 @@ impl Thumbnails {
         let image_height = (logic::THUMB_H * scale).round() as i32 - 2 * inset;
         let opacity = (255.0 * amount).round().clamp(0.0, 255.0) as u8;
         let mut rect = RECT::default();
-        if let Err(error) = unsafe { GetWindowRect(popup, &mut rect) } {
-            Self::debug("popup rect", &error);
+        if unsafe { GetWindowRect(popup, &mut rect) }.is_err() {
             return;
         }
         for preview in &self.previews {
@@ -340,14 +331,13 @@ impl Thumbnails {
                 fVisible: BOOL(1),
                 fSourceClientAreaOnly: BOOL(0),
             };
-            if let Err(error) = unsafe { DwmUpdateThumbnailProperties(preview.id, &properties) } {
-                Self::debug("update", &error);
-            }
+            let _ = unsafe { DwmUpdateThumbnailProperties(preview.id, &properties) };
         }
     }
 
     /// Starts the fade in when the previews first appear.
     pub fn begin_show(&mut self, owner: HWND, popup: HWND, dpi: u32) {
+        self.owner = owner;
         if self.previews.is_empty() {
             return;
         }
@@ -365,6 +355,7 @@ impl Thumbnails {
     /// Starts the fade out from wherever the fade in currently is. Returns
     /// false when there is nothing to animate and the caller should close now.
     pub fn begin_hide(&mut self, owner: HWND) -> bool {
+        self.owner = owner;
         if self.is_empty() {
             return false;
         }
@@ -425,6 +416,12 @@ impl Thumbnails {
     }
 }
 
+impl Drop for Thumbnails {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// A translucent wash over the hovered tile. Windows paints it with the
 /// theme's window brush; the layered alpha keeps it barely there.
 pub unsafe extern "system" fn tint_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -462,7 +459,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fade_is_monotone_in_each_direction() {
+    fn closed_previews_allocate_no_capture_resources() {
         let thumbs = Thumbnails::new();
         // With no previews registered, amount is the fully shown state.
         assert_eq!(thumbs.amount(), 1.0);
@@ -471,7 +468,21 @@ mod tests {
     }
 
     #[test]
-    fn debounce_is_shorter_than_the_steady_hover_delay() {
-        assert!(DEBOUNCE < Duration::from_millis(450));
+    fn clearing_resets_a_pending_hide_without_allocating_capture() {
+        let mut thumbs = Thumbnails::new();
+        assert!(thumbs.capture.is_none());
+        thumbs.targets = vec![1, 2];
+        thumbs.anim = Some(Anim {
+            started: Instant::now(),
+            from: 1.0,
+            to: 0.0,
+        });
+        assert!(thumbs.animating_out());
+        thumbs.cancel_hide();
+        assert!(!thumbs.animating_out());
+        thumbs.clear();
+        assert!(thumbs.targets.is_empty());
+        assert!(thumbs.anim.is_none());
+        assert!(thumbs.capture.is_none());
     }
 }
