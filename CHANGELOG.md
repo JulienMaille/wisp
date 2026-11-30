@@ -2,17 +2,11 @@
 
 User-facing changes in each release. Each release on GitHub lists these notes and its pull requests.
 
-## Unreleased
-
-### Changes
-
-- Window previews are now the default **Window list**, also for configs still on the old default. To go back, choose **Titles, for multiple windows** in Settings.
-
 ## 0.9.1 - 2026-11-30
 
 ### New
 
-- **Window list** › **Previews for every app** shows a live preview of each of an app's windows when you hover it in the dock, with its title and a close button. (#143)
+- Hovering an app in the dock shows a live preview of each of its windows, with its title and a close button. Previews are the new default **Window list**, also for configs still on the old default. To go back, choose **Titles, for multiple windows** in Settings. (#143, #150)
 
 ### Fixes
 
