@@ -6,7 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- Dock items animate as they appear, move and leave, and the notification flyout settles with a bounce when it opens. Window previews rise gently into place as they fade in.
+- Dock items animate as they appear, move and leave, and the notification flyout settles with a bounce when it opens. Window previews rise gently into place as they fade in. (#154, by @JulienMaille)
 
 ## 0.9.1 - 2026-11-30
 
