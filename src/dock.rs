@@ -5,8 +5,6 @@ mod dodge;
 
 #[path = "dock/artwork.rs"]
 mod artwork;
-#[path = "dock/capture.rs"]
-mod capture;
 #[path = "dock/desktops.rs"]
 mod desktops;
 #[path = "dock/jump_lists.rs"]
@@ -678,6 +676,7 @@ pub(crate) fn retain_message(msg: u32) -> bool {
             | WM_DOCK_WAKE
             | WM_PAINT
             | WM_DISPLAYCHANGE
+            | WM_SHOWWINDOW
             | WM_DPICHANGED
             | WM_SETTINGCHANGE
             | WM_THEMECHANGED
@@ -955,43 +954,6 @@ impl Dock {
             ..Default::default()
         };
         if unsafe { RegisterClassExW(&popup) } == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
-            return Err(Error::from_thread());
-        }
-        // DWM thumbnails need a top-level destination window; each preview
-        // gets its own host above the popup's Direct2D surface.
-        let thumb = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(thumbnails::thumb_wndproc),
-            hInstance: instance.into(),
-            lpszClassName: w!("Wisp.DockThumb"),
-            hCursor: class.hCursor,
-            ..Default::default()
-        };
-        if unsafe { RegisterClassExW(&thumb) } == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
-            return Err(Error::from_thread());
-        }
-        let tint = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(thumbnails::tint_wndproc),
-            hInstance: instance.into(),
-            lpszClassName: w!("Wisp.DockThumbTint"),
-            hCursor: class.hCursor,
-            ..Default::default()
-        };
-        if unsafe { RegisterClassExW(&tint) } == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
-            return Err(Error::from_thread());
-        }
-        // Chromium stops rendering occluded windows, which makes both DWM
-        // thumbnails and WGC black. It un-occludes them while a window of the
-        // taskbar's preview class shows, so previews show a hidden one.
-        let signal = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(thumbnails::thumb_wndproc),
-            hInstance: instance.into(),
-            lpszClassName: thumbnails::SIGNAL_CLASS,
-            ..Default::default()
-        };
-        if unsafe { RegisterClassExW(&signal) } == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread());
         }
         for (kind, style, title) in [
@@ -1726,10 +1688,11 @@ impl State {
                     || previous.as_ref().is_none_or(|(id, name, windows)| {
                         !id.eq_ignore_ascii_case(&item.app.id)
                             || *name != item.app.name
-                            || windows.len() != item.windows.len()
-                            || windows
-                                .iter()
-                                .any(|old| !item.windows.iter().any(|new| old.hwnd == new.hwnd))
+                            || (self.window_list_mode != WindowListMode::Thumbnails
+                                && (windows.len() != item.windows.len()
+                                    || windows
+                                        .iter()
+                                        .any(|old| !item.windows.iter().any(|new| old.hwnd == new.hwnd))))
                     })
             })
         {
@@ -2923,16 +2886,13 @@ impl State {
     /// Drops every live preview when the popup closes or its windows change.
     fn clear_thumbnails(&mut self) {
         self.thumbnails.close();
-        self.windows_renderer.clear_captures();
-    }
-
-    /// Registers previews for the windows the popup will actually show.
-    fn register_thumbnails(&mut self) {
-        if self.window_list_mode != WindowListMode::Thumbnails {
-            self.thumbnails.close();
-            return;
+        unsafe {
+            let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
+            if style & WS_EX_LAYERED.0 as isize != 0 {
+                let _ = SetLayeredWindowAttributes(self.windows, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongPtrW(self.windows, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+            }
         }
-        self.thumbnails.sync(self.windows, &self.windows_targets, self.dpi);
     }
 
     /// Applies the current fade to the previews and the popup.
@@ -3048,7 +3008,6 @@ impl State {
             };
         }
         self.layout_windows(slot, rows, targets);
-        self.register_thumbnails();
         self.show_thumb_anim();
     }
 
@@ -3059,21 +3018,46 @@ impl State {
             return;
         };
         let Some(item) = self.item_at(slot) else { return };
-        let mut rows = self.windows_rows.clone();
-        for (row, target) in rows.iter_mut().zip(&self.windows_targets) {
-            let Some(window) = item.windows.iter().find(|window| window.hwnd == *target) else {
-                self.hide_windows();
-                return;
-            };
-            *row = match window.title.trim() {
+        if self.window_list_mode != WindowListMode::Thumbnails {
+            let mut rows = self.windows_rows.clone();
+            for (row, target) in rows.iter_mut().zip(&self.windows_targets) {
+                let Some(window) = item.windows.iter().find(|window| window.hwnd == *target) else {
+                    self.hide_windows();
+                    return;
+                };
+                *row = match window.title.trim() {
+                    "" => item.app.name.clone(),
+                    title => title.to_string(),
+                };
+            }
+            if rows != self.windows_rows {
+                self.layout_windows(slot, rows, self.windows_targets.clone());
+            }
+            return;
+        }
+        let targets: Vec<_> = item.windows.iter().map(|window| window.hwnd).collect();
+        let rows: Vec<_> = item
+            .windows
+            .iter()
+            .map(|window| match window.title.trim() {
                 "" => item.app.name.clone(),
                 title => title.to_string(),
-            };
+            })
+            .collect();
+        let changed = !self.thumbnails.matches(&targets);
+        if changed {
+            self.layout_windows(slot, rows, targets);
+            return;
         }
-        self.register_thumbnails();
-        if rows != self.windows_rows {
-            self.layout_windows(slot, rows, self.windows_targets.clone());
-            self.place_thumbnails(self.thumbnails.amount());
+        let mut rows = rows;
+        rows.truncate(self.windows_targets.len());
+        if targets.len() > self.windows_targets.len() {
+            rows.push(format!("+{} more", targets.len() - self.windows_targets.len()));
+        }
+        self.windows_rows = rows;
+        // Foreground changes also repaint the active fill; no DWM re-registration.
+        unsafe {
+            let _ = InvalidateRect(Some(self.windows), None, false);
         }
     }
 
@@ -3093,9 +3077,16 @@ impl State {
         let gap = (6.0 * scale).round() as i32;
         let available = anchor.top - gap - (info.rcWork.top + gap);
         let wide = info.rcWork.right - info.rcWork.left - 2 * gap;
+        if thumbnails {
+            unsafe {
+                let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
+                SetWindowLongPtrW(self.windows, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+            }
+            self.thumbnails.sync(self.windows, &targets, self.dpi);
+        }
         let capacity = if thumbnails {
             if logic::thumbnail_height(scale) <= available {
-                logic::thumbnail_columns(wide, scale)
+                logic::thumbnail_columns(wide, scale, &self.thumbnails.widths)
             } else {
                 0
             }
@@ -3109,7 +3100,7 @@ impl State {
         if rows.len() > capacity {
             // Keep the first (most recently used) windows. The final row only
             // reports the remainder and has no target or hover highlight.
-            let visible = capacity - 1;
+            let visible = if thumbnails { capacity } else { capacity - 1 };
             let total = self.item_at(slot).map_or(targets.len(), |item| item.windows.len());
             rows.truncate(visible);
             targets.truncate(visible);
@@ -3119,7 +3110,7 @@ impl State {
             let more = rows.len() > targets.len();
             let tiles = rows.len() - usize::from(more);
             (
-                logic::thumbnail_width(tiles, more, scale),
+                logic::thumbnail_width(&self.thumbnails.widths[..tiles], more, scale),
                 logic::thumbnail_height(scale),
             )
         } else {
@@ -3148,12 +3139,10 @@ impl State {
             );
             let _ = InvalidateRect(Some(self.windows), None, false);
         }
-        self.thumbnails.set_base(RECT {
-            left: x,
-            top: anchor.top - gap - height,
-            right: x + width,
-            bottom: anchor.top - gap,
-        });
+        if thumbnails {
+            self.thumbnails.visible = self.windows_targets.len();
+            self.place_thumbnails(self.thumbnails.amount());
+        }
     }
 
     /// The window row or preview tile under a popup pointer position.
@@ -3163,7 +3152,7 @@ impl State {
             return logic::thumbnail_hit(
                 (lp.0 as i16) as f32 / scale,
                 ((lp.0 >> 16) as i16) as f32 / scale,
-                self.windows_targets.len(),
+                &self.thumbnails.widths[..self.windows_targets.len()],
             );
         }
         let y = ((lp.0 >> 16) as i16) as f32 / scale;
@@ -4450,8 +4439,6 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     let hover = s.windows_hit(lp);
                     if s.windows_hover != hover {
                         s.windows_hover = hover;
-                        let (popup, dpi) = (s.windows, s.dpi);
-                        s.thumbnails.set_hover(popup, dpi, hover);
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -4466,6 +4453,8 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     let Ok(mut s) = cell.try_borrow_mut() else {
                         return DefWindowProcW(hwnd, msg, wp, lp);
                     };
+                    s.windows_hover = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                     s.leave_windows();
                     return LRESULT(0);
                 }
@@ -4476,8 +4465,19 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     if let Some(row) = s.windows_hit(lp)
                         && let Some(&target) = s.windows_targets.get(row)
                     {
-                        s.hide_windows();
-                        let result = if msg == WM_MBUTTONUP {
+                        let scale = s.dpi as f32 / 96.0;
+                        let close = msg == WM_MBUTTONUP
+                            || (s.window_list_mode == WindowListMode::Thumbnails
+                                && logic::thumbnail_close_hit(
+                                    (lp.0 as i16) as f32 / scale,
+                                    ((lp.0 >> 16) as i16) as f32 / scale,
+                                    &s.thumbnails.widths,
+                                    row,
+                                ));
+                        if !close || s.window_list_mode != WindowListMode::Thumbnails {
+                            s.hide_windows();
+                        }
+                        let result = if close {
                             open_windows::close(target)
                         } else {
                             open_windows::focus(target)
@@ -4488,12 +4488,36 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                     return LRESULT(0);
                 }
+                WM_SHOWWINDOW if wp.0 == 0 && !IsWindowVisible(hwnd).as_bool() => {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        s.hide_windows();
+                    }
+                    return LRESULT(0);
+                }
+                WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        s.hide_windows();
+                    }
+                    return LRESULT(0);
+                }
                 WM_PAINT => {
                     let Ok(mut s) = cell.try_borrow_mut() else {
                         return DefWindowProcW(hwnd, msg, wp, lp);
                     };
                     let mut paint = PAINTSTRUCT::default();
                     let _ = BeginPaint(hwnd, &mut paint);
+                    let icon = s
+                        .windows_slot
+                        .and_then(|slot| s.item_at(slot))
+                        .and_then(|item| {
+                            s.icons.get(&item.app.id).or_else(|| {
+                                item.app
+                                    .path
+                                    .as_ref()
+                                    .and_then(|path| s.icons.get(&format!("exe:{}", path.to_lowercase())))
+                            })
+                        })
+                        .cloned();
                     let State {
                         windows_renderer,
                         palette,
@@ -4506,16 +4530,20 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         ..
                     } = &mut *s;
                     let style = if *window_list_mode == WindowListMode::Thumbnails {
-                        render::WindowRows::Previews {
-                            targets: windows_targets.len(),
-                        }
+                        render::WindowRows::Previews(thumbnails)
                     } else {
                         render::WindowRows::Titles
                     };
-                    let frames = thumbnails.captures();
-                    if let Err(error) =
-                        windows_renderer.draw_windows(hwnd, *dpi, palette, windows_rows, *windows_hover, style, &frames)
-                    {
+                    if let Err(error) = windows_renderer.draw_windows(
+                        hwnd,
+                        *dpi,
+                        palette,
+                        windows_rows,
+                        *windows_hover,
+                        style,
+                        windows_targets,
+                        icon.as_ref(),
+                    ) {
                         eprintln!("Dock window list: {error}");
                     }
                     let _ = EndPaint(hwnd, &paint);

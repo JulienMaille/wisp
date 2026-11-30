@@ -750,19 +750,21 @@ pub const CLOCK_W: f32 = 88.0;
 pub const LIST_PAD: (f32, f32) = (7.0, 3.0);
 pub const LIST_ROW: f32 = 22.0;
 pub const LIST_TEXT_MAX: f32 = 280.0;
-/// Live window previews, in DIPs: previews sit side by side with titles below.
-pub const THUMB_W: f32 = 200.0;
+/// Live window previews, in DIPs: previews sit side by side with titles above.
+pub const THUMB_MIN_W: f32 = 144.0;
+pub const THUMB_MAX_W: f32 = 260.0;
+pub const THUMB_INSET: f32 = 6.0;
 pub const THUMB_H: f32 = 112.5;
-pub const THUMB_TITLE_H: f32 = 20.0;
-pub const THUMB_TILE_H: f32 = THUMB_H + THUMB_TITLE_H;
+pub const THUMB_TITLE_H: f32 = 28.0;
+pub const THUMB_TILE_H: f32 = THUMB_H + THUMB_TITLE_H + THUMB_INSET;
 /// The overflow tile is text only, so it need not be as wide as a preview.
 pub const THUMB_MORE_W: f32 = 76.0;
 pub const THUMB_PAD: f32 = 6.0;
-/// Width of a row of `tiles` previews plus an optional slim overflow tile.
-pub fn thumbnail_width(tiles: usize, more: bool, scale: f32) -> i32 {
-    let dip = tiles as f32 * THUMB_W
+/// Physical width of the variable-width tiles and optional overflow tile.
+pub fn thumbnail_width(widths: &[f32], more: bool, scale: f32) -> i32 {
+    let dip = widths.iter().sum::<f32>()
         + if more { THUMB_MORE_W } else { 0.0 }
-        + (tiles + usize::from(more) + 1) as f32 * THUMB_PAD;
+        + (widths.len() + usize::from(more) + 1) as f32 * THUMB_PAD;
     (dip * scale).ceil() as i32
 }
 
@@ -778,14 +780,29 @@ pub fn preview_fit(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize)
     )
 }
 
-/// Preview hit testing excludes padding, gaps and the overflow tile.
-pub fn thumbnail_hit(x: f32, y: f32, count: usize) -> Option<usize> {
-    if !(THUMB_PAD..THUMB_PAD + THUMB_TILE_H).contains(&y) || x < THUMB_PAD {
+/// Left edge of a tile in popup DIPs, shared by rendering and hit testing.
+pub fn thumbnail_left(widths: &[f32], column: usize) -> f32 {
+    THUMB_PAD + widths.iter().take(column).sum::<f32>() + column as f32 * THUMB_PAD
+}
+pub fn thumbnail_tile_width(w: usize, h: usize) -> f32 {
+    if w == 0 || h == 0 {
+        return 200.0;
+    }
+    (THUMB_H * w as f32 / h as f32 + 2.0 * THUMB_INSET).clamp(THUMB_MIN_W, THUMB_MAX_W)
+}
+/// Hit testing excludes padding, gaps and the overflow tile.
+pub fn thumbnail_hit(x: f32, y: f32, widths: &[f32]) -> Option<usize> {
+    if !(THUMB_PAD..THUMB_PAD + THUMB_TILE_H).contains(&y) {
         return None;
     }
-    let offset = x - THUMB_PAD;
-    let column = (offset / (THUMB_W + THUMB_PAD)) as usize;
-    (column < count && offset % (THUMB_W + THUMB_PAD) < THUMB_W).then_some(column)
+    widths.iter().enumerate().find_map(|(i, w)| {
+        let left = thumbnail_left(widths, i);
+        (x >= left && x < left + w).then_some(i)
+    })
+}
+pub fn thumbnail_close_hit(x: f32, y: f32, widths: &[f32], column: usize) -> bool {
+    let right = thumbnail_left(widths, column) + widths[column];
+    (right - THUMB_TITLE_H..right).contains(&x) && (THUMB_PAD..THUMB_PAD + THUMB_TITLE_H).contains(&y)
 }
 
 /// Physical-pixel height of a preview popup: one tile plus both paddings.
@@ -794,14 +811,14 @@ pub fn thumbnail_height(scale: f32) -> i32 {
 }
 
 /// How many preview tiles fit in a physical-pixel width, including paddings.
-pub fn thumbnail_columns(available: i32, scale: f32) -> usize {
-    let dip = available.max(0) as f32 / scale;
-    let columns = ((dip - THUMB_PAD) / (THUMB_W + THUMB_PAD)).floor() as usize;
-    if columns > 0 && thumbnail_width(columns, false, scale) > available {
-        columns - 1
-    } else {
-        columns
+pub fn thumbnail_columns(available: i32, scale: f32, widths: &[f32]) -> usize {
+    if thumbnail_width(widths, false, scale) <= available {
+        return widths.len();
     }
+    (0..widths.len())
+        .rev()
+        .find(|&n| thumbnail_width(&widths[..n], true, scale) <= available)
+        .unwrap_or(0)
 }
 /// Whole rows that fit in a physical-pixel height, including both DIP paddings.
 /// The popup rounds to whole physical pixels at fractional scales.
@@ -1581,15 +1598,18 @@ mod tests {
     }
 
     #[test]
-    fn preview_hits_exclude_gaps_padding_overflow_and_outside() {
-        assert_eq!(thumbnail_hit(THUMB_PAD, THUMB_PAD, 2), Some(0));
-        assert_eq!(thumbnail_hit(THUMB_PAD + THUMB_W, THUMB_PAD, 2), None);
-        assert_eq!(thumbnail_hit(2.0 * THUMB_PAD + THUMB_W, THUMB_PAD, 2), Some(1));
-        assert_eq!(thumbnail_hit(2.0 * THUMB_PAD + THUMB_W, THUMB_PAD, 1), None);
-        assert_eq!(thumbnail_hit(-1.0, THUMB_PAD, 2), None);
-        assert_eq!(thumbnail_hit(THUMB_PAD, 0.0, 2), None);
-        assert_eq!(thumbnail_hit(THUMB_PAD, THUMB_PAD + THUMB_TILE_H, 2), None);
-        assert_eq!(thumbnail_hit(THUMB_PAD, THUMB_PAD, 0), None);
+    fn preview_geometry_and_close_hits() {
+        let widths = [144.0, 260.0];
+        assert_eq!(thumbnail_hit(6.0, 6.0, &widths), Some(0));
+        assert_eq!(thumbnail_hit(150.0, 6.0, &widths), None);
+        assert_eq!(thumbnail_hit(156.0, 6.0, &widths), Some(1));
+        assert_eq!(thumbnail_hit(416.0, 6.0, &widths), None);
+        assert_eq!(thumbnail_hit(6.0, 0.0, &widths), None);
+        assert!(thumbnail_close_hit(149.0, 7.0, &widths, 0));
+        assert!(!thumbnail_close_hit(149.0, 40.0, &widths, 0));
+        assert_eq!(thumbnail_tile_width(0, 0), 200.0);
+        assert_eq!(thumbnail_tile_width(100, 900), THUMB_MIN_W);
+        assert_eq!(thumbnail_tile_width(900, 100), THUMB_MAX_W);
     }
 
     #[test]
@@ -1602,24 +1622,16 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_fit_whole_columns_with_padding_at_each_scale() {
+    fn variable_previews_and_overflow_fit_at_each_dpi() {
+        let widths = [144.0, 212.0, 260.0];
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            for columns in [1, 2, 3] {
-                let width = thumbnail_width(columns, false, scale);
-                assert_eq!(thumbnail_columns(width, scale), columns);
-                assert_eq!(thumbnail_columns(width - 1, scale), columns - 1);
-            }
-        }
-        assert_eq!(thumbnail_columns(0, 1.0), 0);
-    }
-
-    #[test]
-    fn overflow_tile_is_narrower_than_a_preview() {
-        for scale in [1.0, 1.25, 1.5, 2.0] {
-            let one = thumbnail_width(1, false, scale);
-            let with_more = thumbnail_width(1, true, scale);
-            assert!(with_more > one);
-            assert!(with_more < thumbnail_width(2, false, scale));
+            let full = thumbnail_width(&widths, false, scale);
+            assert_eq!(thumbnail_columns(full, scale, &widths), 3);
+            assert_eq!(thumbnail_columns(full - 1, scale, &widths), 2);
+            let overflow = thumbnail_width(&widths[..1], true, scale);
+            assert_eq!(thumbnail_columns(overflow, scale, &widths), 1);
+            assert!(overflow < thumbnail_width(&widths[..2], false, scale));
+            assert_eq!(thumbnail_columns(0, scale, &widths), 0);
         }
     }
 

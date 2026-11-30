@@ -23,10 +23,9 @@ const UPPER: (f32, f32) = (8.0, 29.0);
 const LOWER: (f32, f32) = (28.0, 48.0);
 
 /// How an app's windows are shown in the hover popup.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum WindowRows {
+pub enum WindowRows<'a> {
     Titles,
-    Previews { targets: usize },
+    Previews(&'a super::thumbnails::Thumbnails),
 }
 
 struct Target {
@@ -35,8 +34,6 @@ struct Target {
     bitmaps: HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
     /// Notification-area icons, by their tray identity.
     tray: HashMap<Key, (Arc<IconPixels>, ID2D1Bitmap)>,
-    /// Live WGC frames, by preview column.
-    captures: HashMap<usize, (Arc<IconPixels>, ID2D1Bitmap)>,
     size: D2D_SIZE_U,
 }
 
@@ -306,7 +303,6 @@ impl Renderer {
                 brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
                 bitmaps: HashMap::new(),
                 tray: HashMap::new(),
-                captures: HashMap::new(),
                 size: D2D_SIZE_U::default(),
             });
         }
@@ -357,14 +353,7 @@ impl Renderer {
         }
     }
 
-    pub fn clear_captures(&mut self) {
-        if let Some(target) = &mut self.target {
-            target.captures.clear();
-        }
-    }
-
-    /// Draws an app's windows as a list, or as labels under live DWM previews.
-    /// The previews live in top-level host windows above this surface.
+    /// Paints the tile chrome beneath the popup's DWM thumbnails.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_windows(
         &mut self,
@@ -373,105 +362,40 @@ impl Renderer {
         palette: &Palette,
         rows: &[String],
         hover: Option<usize>,
-        style: WindowRows,
-        captures: &[(usize, Arc<IconPixels>)],
+        style: WindowRows<'_>,
+        targets: &[isize],
+        icon: Option<&Arc<IconPixels>>,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
-            let previews = matches!(style, WindowRows::Previews { .. });
-            let tiles = match style {
-                WindowRows::Previews { targets } => targets.min(rows.len()),
-                WindowRows::Titles => rows.len(),
+            let previews = match style {
+                WindowRows::Previews(p) => Some(p),
+                WindowRows::Titles => None,
             };
-            let more = previews && tiles < rows.len();
-            if previews {
-                let pad = logic::THUMB_PAD;
-                let step = logic::THUMB_W + pad;
-                target
-                    .captures
-                    .retain(|column, _| captures.iter().any(|(c, _)| c == column));
-                // A soft placeholder under each preview, left alone when a
-                // window is minimized or its first frame hasn't arrived.
-                let placeholder = D2D1_COLOR_F {
-                    a: 0.06,
-                    ..palette.text
-                };
-                for column in 0..tiles {
-                    let left = pad + column as f32 * step + 2.0;
-                    let top = pad + 2.0;
-                    unsafe {
-                        target.brush.SetColor(&placeholder);
-                        target.rt.FillRoundedRectangle(
-                            &rounded(
-                                rect(left, top, left + logic::THUMB_W - 4.0, top + logic::THUMB_H - 4.0),
-                                3.0,
-                            ),
-                            &target.brush,
-                        );
-                    }
-                }
-                for &(column, ref pixels) in captures {
-                    let stale = target
-                        .captures
-                        .get(&column)
-                        .is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels));
-                    if stale {
-                        let bitmap = unsafe {
-                            target.rt.CreateBitmap(
-                                D2D_SIZE_U {
-                                    width: pixels.width,
-                                    height: pixels.height,
-                                },
-                                Some(pixels.bgra.as_ptr().cast()),
-                                pixels.width * 4,
-                                &D2D1_BITMAP_PROPERTIES {
-                                    pixelFormat: D2D1_PIXEL_FORMAT {
-                                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                                    },
-                                    dpiX: 96.0,
-                                    dpiY: 96.0,
-                                },
-                            )?
-                        };
-                        target.captures.insert(column, (pixels.clone(), bitmap));
-                    }
-                    let left = pad + column as f32 * step + 2.0;
-                    let top = pad + 2.0;
-                    unsafe {
-                        target.rt.DrawBitmap(
-                            &target.captures[&column].1,
-                            Some(&rect(
-                                left,
-                                top,
-                                left + logic::THUMB_W - 4.0,
-                                top + logic::THUMB_H - 4.0,
-                            )),
-                            1.0,
-                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                            None,
-                        );
-                    }
-                }
-            }
+            let foreground = unsafe { GetForegroundWindow() }.0 as isize;
             for (index, row) in rows.iter().enumerate() {
-                let (line, highlight) = if previews {
-                    let pad = logic::THUMB_PAD;
-                    let step = logic::THUMB_W + pad;
-                    if more && index == tiles {
-                        // The "+N more" tile is text only and sits at the end.
-                        let left = pad + tiles as f32 * step;
-                        let slim = rect(left, pad, left + logic::THUMB_MORE_W, pad + logic::THUMB_TILE_H);
-                        (slim, slim)
+                let (mut line, highlight) = if let Some(p) = previews {
+                    let left = logic::thumbnail_left(&p.widths, index);
+                    let width = if index < targets.len() {
+                        p.widths[index]
                     } else {
-                        let left = pad + index as f32 * step;
-                        let title = pad + logic::THUMB_H;
-                        (
-                            rect(left, title, left + logic::THUMB_W, title + logic::THUMB_TITLE_H),
-                            rect(left, pad, left + logic::THUMB_W, pad + logic::THUMB_TILE_H),
-                        )
-                    }
+                        logic::THUMB_MORE_W
+                    };
+                    (
+                        rect(
+                            left + 26.0,
+                            logic::THUMB_PAD + 5.0,
+                            left + width - logic::THUMB_TITLE_H,
+                            logic::THUMB_PAD + logic::THUMB_TITLE_H,
+                        ),
+                        rect(
+                            left,
+                            logic::THUMB_PAD,
+                            left + width,
+                            logic::THUMB_PAD + logic::THUMB_TILE_H,
+                        ),
+                    )
                 } else {
                     let top = logic::LIST_PAD.1 + index as f32 * logic::LIST_ROW;
                     let line = rect(
@@ -482,19 +406,111 @@ impl Renderer {
                     );
                     (line, line)
                 };
-                if hover == Some(index) {
+                if hover == Some(index) || (previews.is_some() && targets.get(index) == Some(&foreground)) {
+                    let mut color = palette.row_selected;
+                    if hover != Some(index) {
+                        color.a *= 0.5;
+                    }
                     unsafe {
-                        target.brush.SetColor(&palette.row_selected);
-                        target.rt.FillRoundedRectangle(&rounded(highlight, 4.0), &target.brush);
+                        target.brush.SetColor(&color);
+                        target.rt.FillRoundedRectangle(&rounded(highlight, 5.0), &target.brush);
                     }
                 }
-                unsafe { target.brush.SetColor(&palette.text) };
+                if let Some(p) = previews {
+                    if index < targets.len() {
+                        if let Some(pixels) = icon {
+                            let key = "window-list-icon".to_string();
+                            if target
+                                .bitmaps
+                                .get(&key)
+                                .is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels))
+                            {
+                                let bitmap = unsafe {
+                                    target.rt.CreateBitmap(
+                                        D2D_SIZE_U {
+                                            width: pixels.width,
+                                            height: pixels.height,
+                                        },
+                                        Some(pixels.bgra.as_ptr().cast()),
+                                        pixels.width * 4,
+                                        &D2D1_BITMAP_PROPERTIES {
+                                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                                            },
+                                            dpiX: 96.0,
+                                            dpiY: 96.0,
+                                        },
+                                    )
+                                }?;
+                                target.bitmaps.insert(key.clone(), (pixels.clone(), bitmap));
+                            }
+                            let bitmap = &target.bitmaps[&key].1;
+                            let left = highlight.left + 6.0;
+                            let top = logic::THUMB_PAD + 6.0;
+                            unsafe {
+                                target.rt.DrawBitmap(
+                                    bitmap,
+                                    Some(&rect(left, top, left + 16.0, top + 16.0)),
+                                    1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            }
+                            if p.fallback(index) {
+                                let x = (highlight.left + highlight.right - 48.0) / 2.0;
+                                let y = logic::THUMB_PAD + logic::THUMB_TITLE_H + (logic::THUMB_H - 48.0) / 2.0;
+                                unsafe {
+                                    target.rt.DrawBitmap(
+                                        bitmap,
+                                        Some(&rect(x, y, x + 48.0, y + 48.0)),
+                                        1.0,
+                                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        if hover == Some(index) {
+                            unsafe {
+                                target.brush.SetColor(&palette.text);
+                            }
+                            let right = highlight.right;
+                            let x = right - logic::THUMB_TITLE_H / 2.0;
+                            let y = logic::THUMB_PAD + logic::THUMB_TITLE_H / 2.0;
+                            unsafe {
+                                target.rt.DrawLine(
+                                    windows_numerics::Vector2 { X: x - 3.0, Y: y - 3.0 },
+                                    windows_numerics::Vector2 { X: x + 3.0, Y: y + 3.0 },
+                                    &target.brush,
+                                    1.0,
+                                    None,
+                                );
+                                target.rt.DrawLine(
+                                    windows_numerics::Vector2 { X: x + 3.0, Y: y - 3.0 },
+                                    windows_numerics::Vector2 { X: x - 3.0, Y: y + 3.0 },
+                                    &target.brush,
+                                    1.0,
+                                    None,
+                                );
+                            }
+                        }
+                    } else {
+                        line = highlight;
+                    }
+                }
+                unsafe {
+                    target.brush.SetColor(&palette.text);
+                }
                 let wide: Vec<u16> = row.encode_utf16().collect();
-                let format = if previews { &formats.thumb_row } else { &formats.row };
                 unsafe {
                     target.rt.DrawText(
                         &wide,
-                        format,
+                        if previews.is_some() {
+                            &formats.thumb_row
+                        } else {
+                            &formats.row
+                        },
                         &line,
                         &target.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -623,7 +639,6 @@ impl Renderer {
                     rt,
                     bitmaps: HashMap::new(),
                     tray: HashMap::new(),
-                    captures: HashMap::new(),
                     size,
                 });
             }
