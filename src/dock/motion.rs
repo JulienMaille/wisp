@@ -31,9 +31,33 @@ pub struct Motion {
 }
 
 impl Motion {
+    /// An item travelling towards its place, fading in as it goes.
+    pub fn arriving(from: f32, to: f32, opacity_from: f32, duration: Duration, now: Instant) -> Self {
+        Self {
+            from,
+            to,
+            opacity_from,
+            opacity_to: 1.0,
+            started: now,
+            duration,
+        }
+    }
+
+    /// An item that leaves where it stands, fading out without sliding.
+    pub fn departing(position: f32, opacity_from: f32, duration: Duration, now: Instant) -> Self {
+        Self {
+            from: position,
+            to: position,
+            opacity_from,
+            opacity_to: 0.0,
+            started: now,
+            duration,
+        }
+    }
+
     pub fn progress(self, now: Instant) -> (f32, bool) {
         let t = (now.duration_since(self.started).as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        (1.0 - (1.0 - t).powi(3), t < 1.0)
+        (crate::ease::out_cubic(t), t < 1.0)
     }
 
     pub fn value(self, now: Instant) -> (f32, f32, bool) {

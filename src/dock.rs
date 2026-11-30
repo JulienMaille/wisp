@@ -467,6 +467,26 @@ pub(super) struct TrayExit {
     pub(super) inline_position: Option<f32>,
 }
 
+/// Where a tray icon stood before the tray changed: its flyout order, the
+/// inline row it sat in, and the position it had animated to.
+#[derive(Clone, Copy)]
+struct TrayPrior {
+    order: f32,
+    opacity: f32,
+    inline: Option<f32>,
+    x: f32,
+    y: f32,
+}
+
+/// The inline row each tray icon sits in, by icon key.
+fn inline_ranks(shown: &[tray::Shown], inline: &[usize]) -> HashMap<tray_host::Key, f32> {
+    inline
+        .iter()
+        .enumerate()
+        .filter_map(|(rank, &index)| shown.get(index).map(|shown| (shown.icon.key(), rank as f32)))
+        .collect()
+}
+
 struct State {
     hwnd: HWND,
     owner: HWND,
@@ -541,7 +561,6 @@ struct State {
     dodge_windows: bool,
     search_button: bool,
     suspended: bool,
-    frame_paced: bool,
     animations_enabled: bool,
     held_dpi: Option<u32>,
     /// Where the window rests, in physical pixels, and when it began sliding there.
@@ -903,7 +922,6 @@ impl Dock {
             dodge_windows: false,
             search_button: true,
             suspended: false,
-            frame_paced: false,
             animations_enabled: animations_enabled(),
             held_dpi: None,
             top: 0,
@@ -1613,14 +1631,7 @@ impl State {
             if self.animations_enabled && ((from - target).abs() > 0.001 || opacity_from < 0.999) {
                 self.app_motion.insert(
                     identity,
-                    motion::Motion {
-                        from,
-                        to: target,
-                        opacity_from,
-                        opacity_to: 1.0,
-                        started: now,
-                        duration: Duration::from_millis(duration),
-                    },
+                    motion::Motion::arriving(from, target, opacity_from, Duration::from_millis(duration), now),
                 );
             }
         }
@@ -1632,14 +1643,7 @@ impl State {
                 self.app_exits.push(AppExit {
                     item: item.clone(),
                     identity,
-                    motion: motion::Motion {
-                        from: position,
-                        to: position,
-                        opacity_from: opacity,
-                        opacity_to: 0.0,
-                        started: now,
-                        duration: Duration::from_millis(motion::EXIT_MS),
-                    },
+                    motion: motion::Motion::departing(position, opacity, Duration::from_millis(motion::EXIT_MS), now),
                 });
             }
         }
@@ -1664,52 +1668,8 @@ impl State {
             return;
         }
         let now = Instant::now();
-        let old_inline_rank: HashMap<_, _> = old_inline
-            .iter()
-            .enumerate()
-            .filter_map(|(rank, &index)| old.get(index).map(|shown| (shown.icon.key(), rank as f32)))
-            .collect();
-        let new_inline_rank: HashMap<_, _> = new_inline
-            .iter()
-            .enumerate()
-            .filter_map(|(rank, &index)| new.get(index).map(|shown| (shown.icon.key(), rank as f32)))
-            .collect();
-        let mut prior: HashMap<_, _> = old
-            .iter()
-            .enumerate()
-            .map(|(index, shown)| {
-                let key = shown.icon.key();
-                let old_motion = self.tray_motion.get(&key);
-                let (target_x, target_y) = logic::flyout_cell(index);
-                let (order, opacity) = old_motion.map_or((index as f32, 1.0), |m| {
-                    let (p, a, _) = m.order.value(now);
-                    (p, a)
-                });
-                let (x, y) = old_motion.map_or((target_x, target_y), |m| (m.x.value(now).0, m.y.value(now).0));
-                let inline = old_motion
-                    .and_then(|m| m.inline)
-                    .map(|m| m.value(now).0)
-                    .or_else(|| old_inline_rank.get(&key).copied());
-                (key, (order, opacity, inline, x, y))
-            })
-            .collect();
-        for exit in &self.tray_exits {
-            let key = exit.shown.icon.key();
-            if new.iter().any(|shown| shown.icon.key() == key) {
-                let (order, opacity, _) = exit.motion.order.value(now);
-                let inline = exit.motion.inline.map(|motion| motion.value(now).0);
-                prior.insert(
-                    key,
-                    (
-                        order,
-                        opacity,
-                        inline,
-                        exit.motion.x.value(now).0,
-                        exit.motion.y.value(now).0,
-                    ),
-                );
-            }
-        }
+        let prior = self.tray_prior(old, old_inline, new, now);
+        let new_inline_rank = inline_ranks(new, new_inline);
         self.tray_exits
             .retain(|exit| !new.iter().any(|shown| shown.icon.key() == exit.shown.icon.key()));
         self.tray_exits.retain(|exit| exit.motion.order.value(now).2);
@@ -1718,97 +1678,160 @@ impl State {
             let key = shown.icon.key();
             let target = index as f32;
             let (target_x, target_y) = logic::flyout_cell(index);
-            let (from, opacity_from, inline_from, from_x, from_y) = prior
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| (target, 0.0, new_inline_rank.get(&key).copied(), target_x, target_y));
-            let order = motion::Motion {
-                from,
-                to: target,
-                opacity_from,
-                opacity_to: 1.0,
-                started: now,
-                duration: Duration::from_millis(if opacity_from < 0.999 {
-                    motion::ENTER_MS
-                } else {
-                    motion::MOVE_MS
-                }),
-            };
+            let prior = prior.get(&key).copied().unwrap_or_else(|| TrayPrior {
+                order: target,
+                opacity: 0.0,
+                inline: new_inline_rank.get(&key).copied(),
+                x: target_x,
+                y: target_y,
+            });
+            let entering = prior.opacity < 0.999;
+            let order = motion::Motion::arriving(
+                prior.order,
+                target,
+                prior.opacity,
+                Duration::from_millis(if entering { motion::ENTER_MS } else { motion::MOVE_MS }),
+                now,
+            );
             let inline = new_inline_rank.get(&key).copied().map(|to| {
-                let from = inline_from.unwrap_or(to);
-                motion::Motion {
-                    from,
-                    to,
-                    opacity_from,
-                    opacity_to: 1.0,
-                    started: now,
-                    duration: order.duration,
-                }
+                let from = prior.inline.unwrap_or(to);
+                motion::Motion::arriving(from, to, prior.opacity, order.duration, now)
             });
             let x = motion::Motion {
-                from: from_x,
+                from: prior.x,
                 to: target_x,
                 ..order
             };
             let y = motion::Motion {
-                from: from_y,
+                from: prior.y,
                 to: target_y,
                 ..order
             };
             if self.animations_enabled
-                && (opacity_from < 0.999
-                    || (from - target).abs() > 0.001
-                    || (from_x - target_x).abs() > 0.001
-                    || (from_y - target_y).abs() > 0.001
+                && (prior.opacity < 0.999
+                    || (prior.order - target).abs() > 0.001
+                    || (prior.x - target_x).abs() > 0.001
+                    || (prior.y - target_y).abs() > 0.001
                     || inline.is_some_and(|m| (m.from - m.to).abs() > 0.001))
             {
                 self.tray_motion.insert(key, TrayMotion { order, x, y, inline });
             }
         }
-        if self.animations_enabled {
-            for (index, shown) in old.iter().enumerate() {
-                let key = shown.icon.key();
-                if new.iter().any(|current| current.icon.key() == key) {
-                    continue;
-                }
-                let (position, opacity, inline_position, x, y) = prior.get(&key).copied().unwrap_or_else(|| {
-                    let (x, y) = logic::flyout_cell(index);
-                    (index as f32, 1.0, None, x, y)
-                });
-                let exiting = motion::Motion {
-                    from: position,
-                    to: position,
-                    opacity_from: opacity,
-                    opacity_to: 0.0,
-                    started: now,
-                    duration: Duration::from_millis(motion::EXIT_MS),
-                };
-                self.tray_exits.push(TrayExit {
-                    shown: shown.clone(),
-                    motion: TrayMotion {
-                        order: exiting,
-                        x: motion::Motion {
-                            from: x,
-                            to: x,
-                            ..exiting
-                        },
-                        y: motion::Motion {
-                            from: y,
-                            to: y,
-                            ..exiting
-                        },
-                        inline: inline_position.map(|p| motion::Motion {
-                            from: p,
-                            to: p,
-                            ..exiting
-                        }),
-                    },
-                    inline_position,
-                });
-            }
-        }
+        self.queue_tray_exits(old, new, &prior, now);
         if !self.tray_motion.is_empty() || !self.tray_exits.is_empty() {
             self.request_motion_tick();
+        }
+    }
+
+    /// Where each tray icon stood before the tray changed, carrying whatever
+    /// part of a running transition it has already animated through.
+    fn tray_prior(
+        &self,
+        old: &[tray::Shown],
+        old_inline: &[usize],
+        new: &[tray::Shown],
+        now: Instant,
+    ) -> HashMap<tray_host::Key, TrayPrior> {
+        let old_inline_rank = inline_ranks(old, old_inline);
+        let mut prior: HashMap<_, _> = old
+            .iter()
+            .enumerate()
+            .map(|(index, shown)| {
+                let key = shown.icon.key();
+                let old_motion = self.tray_motion.get(&key);
+                let (target_x, target_y) = logic::flyout_cell(index);
+                let (order, opacity) = old_motion.map_or((index as f32, 1.0), |m| {
+                    let (position, opacity, _) = m.order.value(now);
+                    (position, opacity)
+                });
+                let (x, y) = old_motion.map_or((target_x, target_y), |m| (m.x.value(now).0, m.y.value(now).0));
+                let inline = old_motion
+                    .and_then(|m| m.inline)
+                    .map(|m| m.value(now).0)
+                    .or_else(|| old_inline_rank.get(&key).copied());
+                (
+                    key,
+                    TrayPrior {
+                        order,
+                        opacity,
+                        inline,
+                        x,
+                        y,
+                    },
+                )
+            })
+            .collect();
+        // An icon that is leaving and coming back starts from where its exit
+        // got to, rather than jumping to its flyout position.
+        for exit in &self.tray_exits {
+            let key = exit.shown.icon.key();
+            if new.iter().any(|shown| shown.icon.key() == key) {
+                let (order, opacity, _) = exit.motion.order.value(now);
+                prior.insert(
+                    key,
+                    TrayPrior {
+                        order,
+                        opacity,
+                        inline: exit.motion.inline.map(|motion| motion.value(now).0),
+                        x: exit.motion.x.value(now).0,
+                        y: exit.motion.y.value(now).0,
+                    },
+                );
+            }
+        }
+        prior
+    }
+
+    /// Fades out the icons the tray no longer shows, where they already stood.
+    fn queue_tray_exits(
+        &mut self,
+        old: &[tray::Shown],
+        new: &[tray::Shown],
+        prior: &HashMap<tray_host::Key, TrayPrior>,
+        now: Instant,
+    ) {
+        if !self.animations_enabled {
+            return;
+        }
+        for (index, shown) in old.iter().enumerate() {
+            let key = shown.icon.key();
+            if new.iter().any(|current| current.icon.key() == key) {
+                continue;
+            }
+            let prior = prior.get(&key).copied().unwrap_or_else(|| {
+                let (x, y) = logic::flyout_cell(index);
+                TrayPrior {
+                    order: index as f32,
+                    opacity: 1.0,
+                    inline: None,
+                    x,
+                    y,
+                }
+            });
+            let exiting =
+                motion::Motion::departing(prior.order, prior.opacity, Duration::from_millis(motion::EXIT_MS), now);
+            self.tray_exits.push(TrayExit {
+                shown: shown.clone(),
+                motion: TrayMotion {
+                    order: exiting,
+                    x: motion::Motion {
+                        from: prior.x,
+                        to: prior.x,
+                        ..exiting
+                    },
+                    y: motion::Motion {
+                        from: prior.y,
+                        to: prior.y,
+                        ..exiting
+                    },
+                    inline: prior.inline.map(|position| motion::Motion {
+                        from: position,
+                        to: position,
+                        ..exiting
+                    }),
+                },
+                inline_position: prior.inline,
+            });
         }
     }
 
