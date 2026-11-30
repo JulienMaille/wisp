@@ -185,11 +185,12 @@ impl Thumbnails {
     }
 
     /// Refreshes source sizes without replacing any DWM registration.
-    /// Returns whether the tile widths changed and require a new popup layout.
+    /// Returns whether any source geometry changed, including within a width clamp.
     pub fn refresh_sizes(&mut self) -> bool {
         let mut changed = false;
         for (column, preview) in self.previews.iter_mut().enumerate() {
             if let Some(preview) = preview {
+                let old_size = preview.size;
                 preview.size = if unsafe { IsIconic(HWND(self.targets[column] as _)) }.as_bool() {
                     (0, 0)
                 } else {
@@ -198,7 +199,7 @@ impl Thumbnails {
                         .unwrap_or_default()
                 };
                 let width = logic::thumbnail_tile_width(preview.size.0, preview.size.1);
-                changed |= self.widths[column] != width;
+                changed |= old_size != preview.size;
                 self.widths[column] = width;
             }
         }

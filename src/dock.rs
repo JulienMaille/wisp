@@ -4544,9 +4544,6 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         let changed = s.thumbnails.refresh_sizes();
                         if changed {
                             s.refresh_window_titles();
-                        } else {
-                            let amount = s.thumbnails.amount();
-                            s.place_thumbnails(amount);
                         }
                     }
                     let State {
